@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.17.2-beta.1
+// @version      0.17.3-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.17.2-beta.1";
+  const APP_VERSION="0.17.3-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1508,16 +1508,20 @@
     const form=document.querySelector("#grading-form");
     if(!form)throw Error("Wilma grading form not found.");
     const cells=[...document.querySelectorAll("#header-left-duplicate td.name[id]")];
-    const fields=[...document.querySelectorAll("#grading input[name]")].filter(el=>/^pk\d+_arv\d+$/.test(el.name));
-    if(!cells.length||!fields.length)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields. No grades changed.");
+    const table=document.querySelector("table#grading");
+    const inputs=[...(table?.querySelectorAll("input[name]")||[])];
+    // The primary grade is the first cell, not absences or other assessment fields.
+    const fields=inputs.filter(el=>el.closest("td")?.cellIndex===0&&/^pk\d+_arv/i.test(el.name)&&el.type!=="hidden");
+    if(!cells.length||!fields.length)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields ("+inputs.length+" named inputs in grading table). No grades changed.");
     if(fields.some(el=>el.form!==form))throw Error("Grade fields are not associated with the expected Wilma form. No grades changed.");
     const seen=new Set(),out=[];
     for(const cell of cells){
       const id=cell.id.match(/^sid(\d+)$/)?.[1];
       if(!id||seen.has(id))throw Error("Student identifier is missing or duplicated.");
       seen.add(id);
-      const candidates=fields.filter(el=>el.name.match(/^pk(\d+)_arv\d+$/)?.[1]===id);
-      if(candidates.length!==1)throw Error("Cannot verify a unique grade field for every Wilma student. No grades were changed.");
+      // The exact suffix is not used as a student identifier.
+      const candidates=fields.filter(el=>el.name.match(/^pk(\d+)_arv/i)?.[1]===id);
+      if(candidates.length!==1)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields; student identifiers do not uniquely correspond. No grades changed.");
       const clone=cell.cloneNode(true);clone.querySelectorAll("img,svg,button,i").forEach(el=>el.remove());
       const name=clone.textContent.replace(/\s+/g," ").trim();
       if(!name)throw Error("A Wilma student name is missing.");
