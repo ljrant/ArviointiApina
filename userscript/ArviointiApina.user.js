@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.17.4-beta.1
+// @version      0.18.0-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.17.4-beta.1";
+  const APP_VERSION="0.18.0-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1179,6 +1179,7 @@
   async function restore(file){try{const p=JSON.parse(await file.text()),next=p.database||p;if(!next?.courses)throw new Error("Not a valid backup.");if(!confirm("Replace all current data with this backup?"))return;db={...fresh(),...next,settings:{...fresh().settings,...(next.settings||{})},courses:next.courses||{}};save();render()}catch(e){alert(e.message)}}
 
   GM_addStyle(`
+.aa-stat-picks{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.aa-stat-picks label{padding:5px 8px;background:#fff;border-radius:4px}.aa-stat-grid{display:grid;gap:8px;overflow:auto;align-items:start}.aa-stat-grid>.aa-card{min-width:0}.aa-stat-table{margin-bottom:10px}.aa-stat-table td:first-child,.aa-stat-table th:first-child{max-width:230px;white-space:normal;overflow-wrap:anywhere}.aa-stat-grid h3{margin-top:8px}.aa-stat-table td{font-variant-numeric:tabular-nums}
   #aa-root,#aa-root *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
   #aa-launch-dock{position:fixed;right:12px;bottom:12px;z-index:2147483647!important;display:flex;align-items:stretch;box-shadow:0 5px 20px #0003;border-radius:999px;overflow:hidden}#aa-launch{display:block!important;visibility:visible!important;opacity:1!important;border:0;background:#24362f;color:#fff;padding:11px 14px;font-weight:700;cursor:pointer}#aa-dock-toggle{border:0;border-left:1px solid #ffffff33;background:#24362f;color:#fff;padding:0 7px;cursor:pointer;font-weight:800}#aa-launch-dock.docked{right:0;border-radius:10px 0 0 10px}#aa-launch-dock.docked #aa-launch{padding:10px 7px}#aa-launch-dock.docked #aa-dock-toggle{padding:0 4px}
   #aa-panel{position:fixed;right:10px;top:10px;bottom:10px;width:min(900px,calc(100vw - 20px));z-index:2147483647;background:#fff;color:#172026;border:1px solid #cfd8d4;border-radius:12px;box-shadow:0 18px 50px #0004;display:flex;flex-direction:column;overflow:hidden;font-size:13px}
@@ -1255,7 +1256,7 @@
     if(compact)return compactView(p);
     tabs(p);const content=document.createElement("div");content.className="aa-content";p.appendChild(content);const c=course();if(!c)return noCourse(content);
     const tab=db.settings.activeTab;
-    if(tab==="assessments")assessments(content,c);else if(tab==="students")students(content,c);else if(tab==="data")data(content,c);else if(tab==="settings")settings(content,c);else gradebook(content,c);
+    if(tab==="assessments")assessments(content,c);else if(tab==="students")students(content,c);else if(tab==="statistics")statistics(content,c);else if(tab==="data")data(content,c);else if(tab==="settings")settings(content,c);else gradebook(content,c);
 
     if(IS_GRADING_LIST){
       setTimeout(()=>setupGradingListPicker(true).catch(error=>console.error("ArviointiApina grading-list refresh failed",error)),0);
@@ -1305,7 +1306,7 @@
 
   function tabs(p){
     const t=document.createElement("div");t.className="aa-tabs";
-    for(const [id,label] of [["gradebook","Gradebook"],["assessments","Assessments"],["students","Students"],["data","Data"],["settings","Settings"]]){const b=document.createElement("button");b.className="aa-tab "+(db.settings.activeTab===id?"active":"");b.textContent=label;b.onclick=()=>{db.settings.activeTab=id;save();render()};t.appendChild(b)}p.appendChild(t);
+    for(const [id,label] of [["gradebook","Gradebook"],["assessments","Assessments"],["students","Students"],["statistics","Statistics"],["data","Data"],["settings","Settings"]]){const b=document.createElement("button");b.className="aa-tab "+(db.settings.activeTab===id?"active":"");b.textContent=label;b.onclick=()=>{db.settings.activeTab=id;save();render()};t.appendChild(b)}p.appendChild(t);
   }
 
   function noCourse(parent){const d=document.createElement("div");d.className="aa-empty";d.textContent="Create a course before importing results.";d.append(document.createElement("br"),btn("Create course",async()=>{const c=await createCourseDialog();if(c)render()},"primary"));parent.appendChild(d)}
@@ -1560,7 +1561,8 @@
     const foot=document.createElement("div");foot.className="aa-modal-foot";
     const close=()=>overlay.remove();
     const apply=btn("Fill Wilma grades",()=>{}, "primary");
-    foot.append(btn("Cancel",close),apply);
+    const capture=btn("Capture current Wilma grades",()=>{}, "");
+    foot.append(btn("Cancel",close),capture,apply);
     let rows=[];
     const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.map(r=>r.cb),"Select all eligible students");
     const refresh=()=>{
@@ -1603,6 +1605,18 @@
       refresh();
     }
     source.onchange=draw;round.onchange=refresh;
+    capture.onclick=()=>{
+      try{
+        const current=wilmaTargets(),c=db.courses[source.value];
+        if(!c||current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma list changed. Reopen export.");
+        const counts=new Map();for(const r of rows)if(r.pick.value)counts.set(r.pick.value,(counts.get(r.pick.value)||0)+1);
+        const matched=rows.filter(r=>c.students[r.pick.value]&&counts.get(r.pick.value)===1);
+        if(!matched.length)return alert("No unique student matches.");
+        if(!confirm("Capture current visible Wilma grades for "+matched.length+" matched students in "+c.name+"? This replaces their previous snapshots, including blank grades. It does not change Wilma."))return;
+        for(const r of matched){c.students[r.pick.value].wilmaGradeSnapshot={grade:r.target.field.value.trim(),capturedAt:now()}}
+        c.updatedAt=now();save();alert("Captured "+matched.length+" student grade fields. View them in Statistics.");
+      }catch(e){alert("Capture stopped: "+e.message)}
+    };
     apply.onclick=()=>{
       refresh();const chosen=rows.filter(r=>r.cb.checked&&!r.cb.disabled);
       if(!chosen.length)return;
@@ -1633,6 +1647,115 @@
       }catch(e){alert("Export stopped: "+e.message+" Check Wilma for any fields already filled.")}
     };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);overlay.onclick=e=>{if(e.target===overlay)close()};
+    draw();
+  }
+
+
+  function descriptiveStats(values){
+    const v=values.filter(x=>typeof x==="number"&&Number.isFinite(x)).sort((a,b)=>a-b),n=v.length;
+    if(!n)return {n:0};
+    const mean=v.reduce((a,b)=>a+b,0)/n;
+    const q=p=>{const i=(n-1)*p,j=Math.floor(i);return v[j]+(v[Math.min(j+1,n-1)]-v[j])*(i-j)};
+    return {n,mean,median:q(.5),sd:Math.sqrt(v.reduce((a,b)=>a+(b-mean)**2,0)/n),min:v[0],max:v[n-1],q1:q(.25),q3:q(.75)};
+  }
+  function numericGrade(label){
+    const m=String(label||"").trim().match(/^(10|[1-9])\s*(½|\+|-|−)?$/);
+    if(!m)return null;
+    return Number(m[1])+(m[2]==="½"?.5:m[2]==="+"?.25:m[2]==="-"||m[2]==="−"?-.25:0);
+  }
+  function statistics(parent,active){
+    const selected=new Set((db.settings.statisticsCourses||[active.id]).filter(id=>db.courses[id]));
+    if(!selected.size)selected.add(active.id);
+    const controls=document.createElement("div");controls.className="aa-card";
+    controls.innerHTML="<h3>Statistics · select courses</h3>";
+    const picks=document.createElement("div");picks.className="aa-stat-picks";
+    const round=document.createElement("input");round.type="checkbox";round.checked=!!db.settings.statisticsRound;
+    const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up for projected Wilma grades");
+    const mode=document.createElement("select");mode.className="aa-select";
+    mode.innerHTML='<option value="all">All results</option><option value="course">Course grades</option><option value="exam">Individual exams / assessments</option><option value="wilma">Wilma grades</option>';
+    controls.append(picks,roundLabel,document.createElement("br"),mode);
+    parent.appendChild(controls);
+    const content=document.createElement("div");parent.appendChild(content);
+    const persist=()=>{db.settings.statisticsCourses=[...selected];db.settings.statisticsRound=round.checked;save();draw()};
+    for(const c of Object.values(db.courses).sort((a,b)=>a.name.localeCompare(b.name,"fi"))){
+      const label=document.createElement("label"),cb=document.createElement("input");cb.type="checkbox";cb.checked=selected.has(c.id);cb.onchange=()=>{if(cb.checked)selected.add(c.id);else selected.delete(c.id);persist()};
+      label.append(cb," "+c.name);label.style.borderLeft="4px solid "+courseColor(c);picks.appendChild(label);
+    }
+    round.onchange=persist;mode.onchange=draw;
+    const table=(container,headers,rows)=>{
+      const wrap=document.createElement("div");wrap.className="aa-table-wrap";
+      const t=document.createElement("table");t.className="aa-table aa-stat-table";
+      const h=t.createTHead().insertRow();for(const x of headers){const th=document.createElement("th");th.textContent=x;h.appendChild(th)}
+      const b=t.createTBody();for(const row of rows){const tr=b.insertRow();for(const x of row){const td=tr.insertCell();td.textContent=x==null?"—":String(x)}}
+      wrap.appendChild(t);container.appendChild(wrap);return t;
+    };
+    const card=(container,title)=>{const d=document.createElement("div");d.className="aa-card";const h=document.createElement("h3");h.textContent=title;d.appendChild(h);container.appendChild(d);return d};
+    const pretty=x=>Number.isFinite(x)?fmt(x,2):"—";
+    const statsRow=(label,values,total)=>{const x=descriptiveStats(values);return[label,x.n,total-x.n,pretty(x.mean),pretty(x.median),pretty(x.sd),pretty(x.min),pretty(x.q1),pretty(x.q3),pretty(x.max)]};
+    const headers=["Measure","N","Missing","Mean","Median","SD","Min","Q1","Q3","Max"];
+    const gradeDistribution=(container,series)=>{
+      const labels=[...new Set(series.flatMap(x=>x.grades.filter(Boolean)))].sort((a,b)=>{
+        const av=numericGrade(a),bv=numericGrade(b);return av!=null&&bv!=null?bv-av:String(a).localeCompare(String(b),"fi",{numeric:true})
+      });
+      if(!labels.length)return;
+      table(container,["Grade",...series.map(x=>x.name)],labels.map(g=>[g,...series.map(x=>{const n=x.grades.filter(y=>y===g).length,total=x.grades.filter(Boolean).length;return n+" ("+(total?fmt(n/total*100,1):"0")+"%)"})]));
+    };
+    function build(c){
+      const students=Object.values(c.students||{}).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
+      const assessments=Object.values(c.assessments||{});
+      const exams=assessments.flatMap(a=>hasParts(a)?[{name:a.name+" (combined)",a},...a.parts.map(p=>({name:a.name+" / "+p.name,a:p,part:true}))]:[{name:a.name,a}]);
+      const rows=students.map(st=>{
+        const result=calc(c,st);
+        const actual=String(st.wilmaGradeSnapshot?.grade||"");
+        const values=exams.map(e=>{
+          const r=e.part?e.a.results?.[st.id]:effectiveResult(e.a,st.id),max=e.part?num(e.a.maxPoints):effectiveMax(e.a);
+          const points=r&&r.points!==null&&r.points!==undefined&&String(r.points).trim()!==""?num(r.points):NaN;
+          const pct=Number.isFinite(points)&&max>0?points/max*100:null;
+          return {points:Number.isFinite(points)?points:null,max,pct,grade:pct===null?"":gradeFor(c,pct)};
+        });
+        return {st,result,actual,projected:result.pct==null?"":wilmaGrade(result.grade,round.checked),values};
+      });
+      return {c,rows,exams};
+    }
+    function draw(){
+      content.replaceChildren();const groups=[...selected].map(id=>db.courses[id]).filter(Boolean).map(build);
+      if(!groups.length){content.textContent="Select at least one course.";return}
+      const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Active students only. Exam grades use the current course boundaries; missing exam results are excluded. Course grades use existing weights and missing-result policy. SD = population standard deviation; quartiles are interpolated. Numeric grade statistics use +/− as ±0.25 and ½ as +0.5. Non-numeric grades appear in distributions but not numeric summaries. Captured Wilma grades are snapshots of visible fields, not verified saved grades.";content.appendChild(note);
+      const compare=card(content,"Course comparison");
+      const measures=[
+        ["Students",g=>g.rows.length],
+        ["Grading system",g=>getGradePreset(g.c.grading?.presetKey)?.name||g.c.grading?.system||"Custom"],
+        ["Mean weighted %",g=>pretty(descriptiveStats(g.rows.map(r=>r.result.pct)).mean)],
+        ["Median weighted %",g=>pretty(descriptiveStats(g.rows.map(r=>r.result.pct)).median)],
+        ["SD weighted %",g=>pretty(descriptiveStats(g.rows.map(r=>r.result.pct)).sd)],
+        ["Mean course grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.result.grade))).mean)],
+        ["Course grades available",g=>g.rows.filter(r=>r.result.grade).length],
+        ["Mean projected Wilma grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.projected))).mean)],
+        ["Mean captured Wilma grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.actual))).mean)],
+        ["Captured Wilma grades",g=>g.rows.filter(r=>r.actual).length]
+      ];
+      table(compare,["Measure",...groups.map(g=>g.c.name)],measures.map(([label,fn])=>[label,...groups.map(fn)]));
+      for(const [label,key] of [["Course grade distribution","course"],["Projected Wilma distribution","projected"],["Captured Wilma distribution","actual"]]){
+        const d=card(content,label);gradeDistribution(d,groups.map(g=>({name:g.c.name,grades:g.rows.map(r=>key==="course"?r.result.grade:r[key])})));
+        if(!d.querySelector("table"))d.append("No grades available.");
+      }
+      const grid=document.createElement("div");grid.className="aa-stat-grid";grid.style.gridTemplateColumns="repeat("+groups.length+",minmax(350px,1fr))";content.appendChild(grid);
+      for(const g of groups){
+        const {c,rows,exams}=g,section=card(grid,c.name);section.style.borderTop="4px solid "+courseColor(c);
+        const stats=[];
+        if(mode.value==="all"||mode.value==="course"){stats.push(statsRow("Weighted %",rows.map(r=>r.result.pct),rows.length),statsRow("Course grade",rows.map(r=>numericGrade(r.result.grade)),rows.length))}
+        if(mode.value==="all"||mode.value==="wilma"){stats.push(statsRow("Wilma projected",rows.map(r=>numericGrade(r.projected)),rows.length),statsRow("Wilma captured",rows.map(r=>numericGrade(r.actual)),rows.length))}
+        if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){stats.push(statsRow(exams[i].name+" · %",rows.map(r=>r.values[i].pct),rows.length),statsRow(exams[i].name+" · grade",rows.map(r=>numericGrade(r.values[i].grade)),rows.length))}
+        table(section,headers,stats);
+        const h=document.createElement("h3");h.textContent="Individual student results";section.appendChild(h);
+        const cols=["Student"],getters=[r=>r.st.canonicalName];
+        if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){cols.push(exams[i].name+" · score / grade");getters.push(r=>{const v=r.values[i];return v.pct==null?"—":pretty(v.points)+"/"+pretty(v.max)+" · "+pretty(v.pct)+"% · "+(v.grade||"—")})}
+        if(mode.value==="all"||mode.value==="course"){cols.push("Weighted %","Course grade");getters.push(r=>pretty(r.result.pct),r=>r.result.grade||"—")}
+        if(mode.value==="all"||mode.value==="wilma"){cols.push("Wilma projected","Wilma captured","Captured date");getters.push(r=>r.projected||"—",r=>r.actual||"—",r=>r.st.wilmaGradeSnapshot?.capturedAt?.slice(0,10)||"—")}
+        table(section,cols,rows.map(r=>getters.map(fn=>fn(r))));
+        if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){const d=card(section,exams[i].name+" · grade distribution");gradeDistribution(d,[{name:"Students",grades:rows.map(r=>r.values[i].grade)}]);if(!d.querySelector("table"))d.append("No grades available.")}
+      }
+    }
     draw();
   }
 
