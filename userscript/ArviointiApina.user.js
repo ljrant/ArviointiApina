@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.16.6-beta.1
+// @version      0.16.7-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.16.6-beta.1";
+  const APP_VERSION="0.16.7-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1888,22 +1888,34 @@
     bar.appendChild(btn("+ Student",()=>{const n=prompt("Student name:");if(n?.trim()){createStudent(c,{name:n,email:"",uuid:""});save();render()}}));
     const search=document.createElement("input");search.className="aa-input";search.placeholder="Filter students…";
     const selected=new Set();
-    bar.append(search,btn("Remove selected from course",()=>{
+    const removeSelected=btn("Remove all selected from course (0)",()=>{
       if(!selected.size)return alert("Select students first.");
       if(!confirm("Remove "+selected.size+" selected students from this course? Their assessment results will be kept so they can be restored."))return;
       for(const id of selected)detachStudent(c,id);save();render();
-    },"danger"));parent.appendChild(bar);
+    },"danger");
+    bar.append(search,removeSelected);parent.appendChild(bar);
+    function syncSelection(){removeSelected.disabled=!selected.size;removeSelected.textContent="Remove all selected from course ("+selected.size+")"}
 
     const table=document.createElement("table");table.className="aa-table";
     table.innerHTML="<thead><tr><th></th><th>Student</th><th>Email</th><th>Assessments</th><th>Assessment participation</th><th></th></tr></thead>";
     const body=document.createElement("tbody");table.appendChild(body);parent.appendChild(table);
     const syncAll=selectAllHeader(table.querySelector("th"),()=>[...body.querySelectorAll("input[type=checkbox]")],"Select all visible students");
 
+    let sortKey="name",sortDir=1;
+    const headers=[...table.querySelectorAll("th")];
+    const sortable=[[1,"name"],[2,"email"],[3,"count"],[4,"participation"]];
+    const sortIcons=sortable.map(([index,key])=>{const th=headers[index],label=th.textContent,icon=document.createElement("button");icon.type="button";icon.className="aa-sort-icon";icon.title="Sort by "+label;icon.setAttribute("aria-label",icon.title);th.append(" ",icon);icon.onclick=()=>{if(sortKey===key)sortDir=-sortDir;else{sortKey=key;sortDir=key==="count"?-1:1}draw()};return{th,key,icon}});
     function draw(){
-      body.innerHTML="";selected.clear();const needle=norm(search.value);
-      const list=Object.values(c.students).filter(st=>!needle||names(st).some(n=>norm(n).includes(needle))||(st.emails||[]).some(e=>norm(e).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
+      for(const {th,key,icon} of sortIcons){icon.textContent=sortKey===key?(sortDir===1?"▲":"▼"):"↕";th.setAttribute("aria-sort",sortKey===key?(sortDir===1?"ascending":"descending"):"none");th.classList.toggle("active-sort",sortKey===key)}
+      body.innerHTML="";const needle=norm(search.value);
+      const list=Object.values(c.students).filter(st=>!needle||names(st).some(n=>norm(n).includes(needle))||(st.emails||[]).some(e=>norm(e).includes(needle)));
+      const participation=st=>Object.values(c.assessments).filter(a=>studentHasAssessmentResult(a,st.id));
+      const byId=new Map(list.map(st=>[st.id,participation(st)]));
+      const compareText=(a,b)=>String(a).localeCompare(String(b),"fi",{numeric:true,sensitivity:"base"});
+      const value=st=>sortKey==="email"?(st.emails||[]).join(", "):sortKey==="count"?byId.get(st.id).length:sortKey==="participation"?byId.get(st.id).map(a=>a.name).sort(compareText).join(", "):st.canonicalName;
+      list.sort((a,b)=>{const x=value(a),y=value(b);return sortDir*(sortKey==="count"?x-y:compareText(x,y))||compareText(a.canonicalName,b.canonicalName)});
       for(const st of list){
-        const tr=document.createElement("tr"),pickTd=document.createElement("td"),pick=document.createElement("input");pick.type="checkbox";pick.onchange=()=>{if(pick.checked)selected.add(st.id);else selected.delete(st.id);syncAll()};pickTd.appendChild(pick);
+        const tr=document.createElement("tr"),pickTd=document.createElement("td"),pick=document.createElement("input");pick.type="checkbox";pick.checked=selected.has(st.id);pick.onchange=()=>{if(pick.checked)selected.add(st.id);else selected.delete(st.id);syncAll();syncSelection()};pickTd.appendChild(pick);
         const n=document.createElement("td");n.textContent=st.canonicalName;
         const e=document.createElement("td");e.textContent=(st.emails||[]).join(", ");
         const aas=Object.values(c.assessments).filter(a=>studentHasAssessmentResult(a,st.id));
@@ -1923,9 +1935,9 @@
         }),btn("Remove course",()=>{if(confirm("Remove "+st.canonicalName+" from this course? Results will be retained.")){detachStudent(c,st.id);save();render()}},"danger"));
         tr.append(pickTd,n,e,count,chips,actions);body.appendChild(tr);
       }
-      syncAll();
+      syncAll();syncSelection();
     }
-    search.oninput=draw;draw();
+    search.oninput=()=>{selected.clear();draw()};draw();
 
     const detached=Object.values(c.detachedStudents||{});
     if(detached.length){
