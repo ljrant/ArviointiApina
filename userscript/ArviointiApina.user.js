@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.17.3-beta.1
+// @version      0.17.4-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.17.3-beta.1";
+  const APP_VERSION="0.17.4-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -2083,14 +2083,33 @@
     const detached=Object.values(c.detachedStudents||{});
     if(detached.length){
       const card=document.createElement("div");card.className="aa-card";card.innerHTML="<h3>Removed from course ("+detached.length+")</h3><div class='aa-muted aa-small'>Stored assessment results are retained.</div>";
+      const controls=document.createElement("div");controls.className="aa-toolbar";
+      const all=document.createElement("input");all.type="checkbox";
+      const allLabel=document.createElement("label");allLabel.append(all," Select all removed students");
+      const picks=[];
+      const bulk=btn("Permanently delete selected (0)",()=>{
+        const ids=picks.filter(p=>p.cb.checked&&c.detachedStudents?.[p.id]&&!c.students?.[p.id]).map(p=>p.id);
+        if(!ids.length)return;
+        if(!confirm("Permanently delete "+ids.length+" removed students and all their stored assessment results from "+c.name+"? This cannot be undone without a backup."))return;
+        for(const id of ids)if(c.detachedStudents?.[id]&&!c.students?.[id])deleteStudentPermanently(c,id);
+        save();render();
+      },"danger");
+      function syncRemoved(){
+        const count=picks.filter(p=>p.cb.checked).length;
+        all.checked=picks.length>0&&count===picks.length;all.indeterminate=count>0&&count<picks.length;
+        bulk.disabled=!count;bulk.textContent="Permanently delete selected ("+count+")";
+      }
+      all.onchange=()=>{for(const p of picks)p.cb.checked=all.checked;syncRemoved()};
+      controls.append(allLabel,bulk);card.appendChild(controls);
       const list=document.createElement("div");list.className="aa-student-picker-scroll";
       for(const st of detached.sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){
         const row=document.createElement("div");row.className="aa-removed-student";
         const aas=Object.values(c.assessments).filter(a=>studentHasAssessmentResult(a,st.id));
         const info=document.createElement("span");info.textContent=st.canonicalName+" · "+aas.length+" assessment"+(aas.length===1?"":"s");
-        row.append(info,btn("Add back",()=>{activateStudent(c,st);save();render()},"primary"),btn("Delete permanently",()=>{if(confirm("Permanently delete "+st.canonicalName+" and all stored results?")){deleteStudentPermanently(c,st.id);save();render()}},"danger"));list.appendChild(row);
+        const cb=document.createElement("input");cb.type="checkbox";cb.setAttribute("aria-label","Select "+st.canonicalName+" for permanent deletion");cb.onchange=syncRemoved;picks.push({id:st.id,cb});
+        row.append(cb,info,btn("Add back",()=>{activateStudent(c,st);save();render()},"primary"),btn("Delete permanently",()=>{if(confirm("Permanently delete "+st.canonicalName+" and all stored results?")){deleteStudentPermanently(c,st.id);save();render()}},"danger"));list.appendChild(row);
       }
-      card.appendChild(list);parent.appendChild(card);
+      syncRemoved();card.appendChild(list);parent.appendChild(card);
     }
   }
 
