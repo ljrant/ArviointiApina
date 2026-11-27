@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.17.0-beta.1
+// @version      0.17.1-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.17.0-beta.1";
+  const APP_VERSION="0.17.1-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1545,10 +1545,8 @@
     source.value=initialCourse.id;
     const round=document.createElement("input");round.type="checkbox";
     const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up (7½ → 8)");
-    const overwrite=document.createElement("input");overwrite.type="checkbox";
-    const overwriteLabel=document.createElement("label");overwriteLabel.append(overwrite," Allow overwriting existing grades");
-    controls.append("Source course: ",source,roundLabel,overwriteLabel);
-    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Only selected, uniquely matched students are filled. Uncertain matches require manual selection. Review and save the grades in Wilma yourself.";
+    controls.append("Source course: ",source,roundLabel);
+    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Only selected, uniquely matched students are filled. Uncertain matches require manual selection. Existing differing grades require individual confirmation. Review and save the grades in Wilma yourself.";
     body.append(controls,note);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
@@ -1572,8 +1570,8 @@
         r.original.textContent=x?.grade||"—";r.next.textContent=grade||"—";
         const old=r.target.field.value.trim();
         r.existing.textContent=old||"—";
-        const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old&&!overwrite.checked?"Existing grade protected":"Ready";
-        r.status.textContent=reason;r.cb.disabled=reason!=="Ready";
+        const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old?"Confirm replacement":"Ready";
+        r.status.textContent=reason;r.cb.disabled=reason!=="Ready"&&reason!=="Confirm replacement";
         if(r.cb.disabled)r.cb.checked=false;
         if(r.cb.checked)count++;
       }
@@ -1599,7 +1597,7 @@
       }
       refresh();
     }
-    source.onchange=draw;round.onchange=refresh;overwrite.onchange=refresh;
+    source.onchange=draw;round.onchange=refresh;
     apply.onclick=()=>{
       refresh();const chosen=rows.filter(r=>r.cb.checked&&!r.cb.disabled);
       if(!chosen.length)return;
@@ -1608,17 +1606,25 @@
         const current=wilmaTargets();
         if(current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma student list changed. Reopen export.");
         for(const r of chosen){
-          if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly||(!overwrite.checked&&r.target.field.value.trim()))throw Error("A grade field changed. Reopen export.");
+          if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly )throw Error("A grade field changed. Reopen export.");
+        }
+        const approved=[];let skipped=0;
+        for(const r of chosen){
+          const previous=r.target.field.value.trim();
+          if(previous===r.grade){skipped++;continue}
+          if(previous&&!confirm(r.target.name+"\n\nExisting Wilma grade: "+previous+"\nNew grade: "+r.grade+"\n\nReplace the existing grade?\nOK = replace; Cancel = keep existing and continue.")){skipped++;continue}
+          approved.push({r,previous,grade:r.grade});
         }
         let filled=0;
-        for(const r of chosen){
-          r.target.field.value=r.grade;
+        for(const {r,previous,grade} of approved){
+          if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly||r.target.field.value.trim()!==previous){skipped++;continue}
+          r.target.field.value=grade;
           r.target.field.dispatchEvent(new Event("input",{bubbles:true}));
           r.target.field.dispatchEvent(new Event("change",{bubbles:true}));
           filled++;
         }
         close();setPanelState(false,compact);render();
-        alert(filled+" grade fields filled. Review them and save manually in Wilma.");
+        alert(filled+" grade fields filled. "+skipped+" skipped or kept unchanged. Review them and save manually in Wilma.");
       }catch(e){alert("Export stopped: "+e.message+" Check Wilma for any fields already filled.")}
     };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);overlay.onclick=e=>{if(e.target===overlay)close()};
