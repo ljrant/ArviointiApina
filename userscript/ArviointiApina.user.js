@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.16.5-beta.1
+// @version      0.16.6-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.16.5-beta.1";
+  const APP_VERSION="0.16.6-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -884,7 +884,12 @@
         }
         count.textContent=rows.filter(r=>r.cb.checked&&!r.cb.disabled).length+" selected of "+rows.length;
       }
-      existingOnly.onchange=refresh;refresh();
+      const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.map(r=>r.cb));
+      const originalRefresh=refresh;
+      function refreshAndSync(){originalRefresh();syncAll()}
+      rows.forEach(r=>r.cb.addEventListener("change",syncAll));
+      controls.addEventListener("click",syncAll);
+      existingOnly.onchange=refreshAndSync;refreshAndSync();
 
       table.appendChild(tbody);wrap.appendChild(table);body.appendChild(wrap);
       const foot=document.createElement("div");foot.className="aa-modal-foot";
@@ -1210,6 +1215,12 @@
   }
 
   function btn(t,fn,cls=""){const b=document.createElement("button");b.type="button";b.className="aa-btn "+cls;b.textContent=t;b.onclick=fn;return b}
+  function selectAllHeader(th,getChecks,label="Select all students"){
+    const master=document.createElement("input");master.type="checkbox";master.title=label;master.setAttribute("aria-label",label);th.prepend(master);
+    function sync(){const checks=getChecks().filter(x=>!x.disabled),n=checks.filter(x=>x.checked).length;master.disabled=!checks.length;master.checked=checks.length>0&&n===checks.length;master.indeterminate=n>0&&n<checks.length}
+    master.onchange=()=>{const checked=master.checked;for(const cb of getChecks()){if(cb.disabled)continue;cb.checked=checked;cb.dispatchEvent(new Event("change",{bubbles:true}))}sync()};
+    return sync;
+  }
   function ensureRoot(){
     if(root)return;
     root=document.createElement("div");root.id="aa-root";
@@ -1886,12 +1897,13 @@
     const table=document.createElement("table");table.className="aa-table";
     table.innerHTML="<thead><tr><th></th><th>Student</th><th>Email</th><th>Assessments</th><th>Assessment participation</th><th></th></tr></thead>";
     const body=document.createElement("tbody");table.appendChild(body);parent.appendChild(table);
+    const syncAll=selectAllHeader(table.querySelector("th"),()=>[...body.querySelectorAll("input[type=checkbox]")],"Select all visible students");
 
     function draw(){
       body.innerHTML="";selected.clear();const needle=norm(search.value);
       const list=Object.values(c.students).filter(st=>!needle||names(st).some(n=>norm(n).includes(needle))||(st.emails||[]).some(e=>norm(e).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
       for(const st of list){
-        const tr=document.createElement("tr"),pickTd=document.createElement("td"),pick=document.createElement("input");pick.type="checkbox";pick.onchange=()=>pick.checked?selected.add(st.id):selected.delete(st.id);pickTd.appendChild(pick);
+        const tr=document.createElement("tr"),pickTd=document.createElement("td"),pick=document.createElement("input");pick.type="checkbox";pick.onchange=()=>{if(pick.checked)selected.add(st.id);else selected.delete(st.id);syncAll()};pickTd.appendChild(pick);
         const n=document.createElement("td");n.textContent=st.canonicalName;
         const e=document.createElement("td");e.textContent=(st.emails||[]).join(", ");
         const aas=Object.values(c.assessments).filter(a=>studentHasAssessmentResult(a,st.id));
@@ -1911,6 +1923,7 @@
         }),btn("Remove course",()=>{if(confirm("Remove "+st.canonicalName+" from this course? Results will be retained.")){detachStudent(c,st.id);save();render()}},"danger"));
         tr.append(pickTd,n,e,count,chips,actions);body.appendChild(tr);
       }
+      syncAll();
     }
     search.oninput=draw;draw();
 
@@ -2138,6 +2151,8 @@
 
     previewGrid.append(previewCard,studentPreviewCard);
     boundaryCard.appendChild(actions);parent.append(boundaryCard,previewGrid);
+    const danger=document.createElement("div");danger.className="aa-card";danger.innerHTML="<h3>Course management</h3><div class=\"aa-muted aa-small\">Deleting this course permanently removes its students and assessment results from ArviointiApina.</div>";
+    danger.appendChild(btn("Delete course",()=>{if(!confirm("Permanently delete "+c.name+" and all its data?"))return;delete db.courses[c.id];db.settings.activeCourseId=null;save();render()},"danger"));parent.appendChild(danger);
   }
 
   function compactView(p){
@@ -2671,6 +2686,7 @@
       return th;
     };
     headRow.append(
+      Object.assign(document.createElement("th"),{textContent:"Select"}),
       makeSortHeader("name","Exam"),
       makeSortHeader("date","Date"),
       makeSortHeader("added","Added to courses"),
@@ -2733,7 +2749,7 @@
         const n=document.createElement("td");n.className="aa-manager-exam";n.textContent=item.title;
         const d=document.createElement("td");d.textContent=item.date||"—";
         const sel=document.createElement("td");sel.className="aa-manager-select";
-        sel.append(state.cb,state.add);
+        const pick=document.createElement("td");pick.appendChild(state.cb);sel.append(state.add);
 
         const courses=document.createElement("td");courses.className="aa-manager-courses";
         const placements=placementsForReviewPath(item.reviewPath);
@@ -2757,7 +2773,7 @@
           }
         }
 
-        tr.append(n,d,courses,sel);tbody.appendChild(tr);
+        tr.append(pick,n,d,courses,sel);tbody.appendChild(tr);
       }
     }
 
