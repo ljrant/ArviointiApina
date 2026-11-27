@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.16.7-beta.1
+// @version      0.17.0-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.16.7-beta.1";
+  const APP_VERSION="0.17.0-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -115,6 +115,7 @@
 
   const IS_ABITTI=location.hostname==="oma.abitti.fi"&&location.pathname.startsWith("/school/review/");
   const IS_GRADING_LIST=location.hostname==="oma.abitti.fi"&&/^\/school\/grading\/?$/.test(location.pathname);
+  const IS_WILMA_GRADING=/(^|\.)inschool\.fi$/.test(location.hostname)&&/^\/groups\/\d+\/grading\/?$/.test(location.pathname);
   const IS_GOOGLE_FORMS=location.hostname==="docs.google.com"&&location.pathname.includes("/forms/");
   const AUTO=.93,SUGGEST=.80;
   const uid=(p="id")=>p+"_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,8);
@@ -1227,7 +1228,7 @@
     const dock=document.createElement("div");dock.id="aa-launch-dock";
     const l=document.createElement("button");l.id="aa-launch";l.textContent="Grades";
     l.title="Open/close ArviointiApina gradebook";
-    l.onclick=()=>{setPanelState(!open,compact);render()};
+    l.onclick=()=>{if(IS_WILMA_GRADING&&!open){db.settings.activeTab="gradebook";setPanelState(true,false)}else setPanelState(!open,compact);render()};
     const d=document.createElement("button");d.id="aa-dock-toggle";d.type="button";d.title="Minimize/restore launcher";
     d.onclick=e=>{e.stopPropagation();launcherDocked=!launcherDocked;db.settings.launcherDocked=launcherDocked;save();render()};
     dock.append(l,d);root.appendChild(dock);document.body.appendChild(root)
@@ -1496,6 +1497,134 @@
     }
   }
 
+
+  function wilmaGrade(label,roundHalves){
+    const m=String(label||"").trim().match(/^(10|[4-9])\s*(½|\+|-|−)?$/);
+    if(!m)return "";
+    return String(Math.min(10,Number(m[1])+(roundHalves&&m[2]==="½"?1:0)));
+  }
+
+  function wilmaTargets(){
+    const form=document.querySelector("#grading-form");
+    if(!form)throw Error("Wilma grading form not found.");
+    const cells=[...form.querySelectorAll("#header-left-duplicate td.name[id]")];
+    const fields=[...form.querySelectorAll("#grading input[name]")].filter(el=>/^pk\d+_arv\d+$/.test(el.name));
+    if(!cells.length||!fields.length)throw Error("Wilma student or grade fields not found.");
+    const seen=new Set(),out=[];
+    for(const cell of cells){
+      const id=cell.id.match(/^sid(\d+)$/)?.[1];
+      if(!id||seen.has(id))throw Error("Student identifier is missing or duplicated.");
+      seen.add(id);
+      const candidates=fields.filter(el=>el.name.match(/^pk(\d+)_arv\d+$/)?.[1]===id);
+      if(candidates.length!==1)throw Error("Cannot verify a unique grade field for every Wilma student. No grades were changed.");
+      const clone=cell.cloneNode(true);clone.querySelectorAll("img,svg,button,i").forEach(el=>el.remove());
+      const name=clone.textContent.replace(/\s+/g," ").trim();
+      if(!name)throw Error("A Wilma student name is missing.");
+      out.push({id,name,field:candidates[0],cell});
+    }
+    if(out.length!==fields.length)throw Error("Student and grade field counts differ. No grades were changed.");
+    return out;
+  }
+
+  function wilmaNameKey(value){
+    return String(value||"").normalize("NFC").toLocaleLowerCase("fi").replace(/[,]/g," ").replace(/\s+/g," ").trim().split(" ").sort().join(" ");
+  }
+
+  function openWilmaExport(initialCourse){
+    let targets;
+    try{targets=wilmaTargets()}catch(e){alert(e.message);return}
+    const overlay=document.createElement("div");overlay.className="aa-modal-overlay";
+    const modal=document.createElement("div");modal.className="aa-modal aa-modal-wide";
+    const head=document.createElement("div");head.className="aa-modal-head";head.textContent="Export grades to Wilma";
+    const body=document.createElement("div");body.className="aa-modal-body";
+    const controls=document.createElement("div");controls.className="aa-toolbar";
+    const source=document.createElement("select");source.className="aa-select";
+    for(const c of Object.values(db.courses).sort((a,b)=>a.name.localeCompare(b.name,"fi"))){
+      const o=document.createElement("option");o.value=c.id;o.textContent=c.name;source.appendChild(o);
+    }
+    source.value=initialCourse.id;
+    const round=document.createElement("input");round.type="checkbox";
+    const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up (7½ → 8)");
+    const overwrite=document.createElement("input");overwrite.type="checkbox";
+    const overwriteLabel=document.createElement("label");overwriteLabel.append(overwrite," Allow overwriting existing grades");
+    controls.append("Source course: ",source,roundLabel,overwriteLabel);
+    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Only selected, uniquely matched students are filled. Uncertain matches require manual selection. Review and save the grades in Wilma yourself.";
+    body.append(controls,note);
+    const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
+    const table=document.createElement("table");table.className="aa-table";
+    table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Weighted %</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
+    const tbody=document.createElement("tbody");table.appendChild(tbody);wrap.appendChild(table);body.appendChild(wrap);
+    const foot=document.createElement("div");foot.className="aa-modal-foot";
+    const close=()=>overlay.remove();
+    const apply=btn("Fill Wilma grades",()=>{}, "primary");
+    foot.append(btn("Cancel",close),apply);
+    let rows=[];
+    const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.map(r=>r.cb),"Select all eligible students");
+    const refresh=()=>{
+      const c=db.courses[source.value];
+      const used=new Map();
+      for(const r of rows)if(r.pick.value)used.set(r.pick.value,(used.get(r.pick.value)||0)+1);
+      let count=0;
+      for(const r of rows){
+        const st=c?.students?.[r.pick.value],x=st?calc(c,st):null;
+        const grade=x?.pct==null?"":wilmaGrade(x.grade,round.checked);
+        r.grade=grade;r.pct.textContent=x?.pct==null?"—":fmt(x.pct,2)+"%";
+        r.original.textContent=x?.grade||"—";r.next.textContent=grade||"—";
+        const old=r.target.field.value.trim();
+        r.existing.textContent=old||"—";
+        const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old&&!overwrite.checked?"Existing grade protected":"Ready";
+        r.status.textContent=reason;r.cb.disabled=reason!=="Ready";
+        if(r.cb.disabled)r.cb.checked=false;
+        if(r.cb.checked)count++;
+      }
+      apply.disabled=!count;apply.textContent="Fill Wilma grades ("+count+")";syncAll();
+    };
+    function draw(){
+      rows=[];tbody.replaceChildren();
+      const c=db.courses[source.value];if(!c){refresh();return}
+      const students=Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
+      for(const target of targets){
+        const tr=document.createElement("tr"),cb=document.createElement("input");cb.type="checkbox";
+        const pick=document.createElement("select");pick.className="aa-select";
+        const none=document.createElement("option");none.value="";none.textContent="— Select student —";pick.appendChild(none);
+        const matches=students.filter(st=>names(st).some(n=>wilmaNameKey(n)===wilmaNameKey(target.name)));
+        for(const st of students){const o=document.createElement("option");o.value=st.id;o.textContent=st.canonicalName;pick.appendChild(o)}
+        if(matches.length===1){pick.value=matches[0].id;cb.checked=true}
+        const td=value=>{const el=document.createElement("td");if(typeof value==="string")el.textContent=value;else el.appendChild(value);tr.appendChild(el);return el};
+        td(cb);td(target.name);td(pick);
+        const pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
+        rows.push({target,cb,pick,pct,original,existing,next,status,grade:""});
+        pick.onchange=()=>{cb.checked=false;refresh()};cb.onchange=refresh;
+        tbody.appendChild(tr);
+      }
+      refresh();
+    }
+    source.onchange=draw;round.onchange=refresh;overwrite.onchange=refresh;
+    apply.onclick=()=>{
+      refresh();const chosen=rows.filter(r=>r.cb.checked&&!r.cb.disabled);
+      if(!chosen.length)return;
+      if(!confirm("Fill "+chosen.length+" grade fields in Wilma from "+db.courses[source.value].name+"? Review the grades before saving."))return;
+      try{
+        const current=wilmaTargets();
+        if(current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma student list changed. Reopen export.");
+        for(const r of chosen){
+          if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly||(!overwrite.checked&&r.target.field.value.trim()))throw Error("A grade field changed. Reopen export.");
+        }
+        let filled=0;
+        for(const r of chosen){
+          r.target.field.value=r.grade;
+          r.target.field.dispatchEvent(new Event("input",{bubbles:true}));
+          r.target.field.dispatchEvent(new Event("change",{bubbles:true}));
+          filled++;
+        }
+        close();setPanelState(false,compact);render();
+        alert(filled+" grade fields filled. Review them and save manually in Wilma.");
+      }catch(e){alert("Export stopped: "+e.message+" Check Wilma for any fields already filled.")}
+    };
+    modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);overlay.onclick=e=>{if(e.target===overlay)close()};
+    draw();
+  }
+
   function gradebook(parent,c){
     const bar=document.createElement("div");bar.className="aa-toolbar";
     const badge=document.createElement("span");badge.className="aa-course-badge";badge.textContent="● "+c.name;badge.style.background=courseColor(c);badge.style.color=contrastText(courseColor(c));
@@ -1504,6 +1633,7 @@
     const search=document.createElement("input");search.className="aa-input aa-gradebook-search";search.placeholder="Search student…";
     bar.append(badge,info,search,btn("+ Add exam",()=>openAddExamDialog(c),"primary"));
     if(IS_ABITTI)bar.appendChild(btn("Import current exam",importDialog));
+    if(IS_WILMA_GRADING)bar.appendChild(btn("Export grades to Wilma",()=>openWilmaExport(c),"primary"));
     bar.appendChild(btn("Export CSV",()=>exportCSV(c)));parent.appendChild(bar);
 
     const allStudents=Object.values(c.students);
