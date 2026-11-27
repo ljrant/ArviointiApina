@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.18.0-beta.1
+// @version      0.18.1-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.18.0-beta.1";
+  const APP_VERSION="0.18.1-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1561,8 +1561,7 @@
     const foot=document.createElement("div");foot.className="aa-modal-foot";
     const close=()=>overlay.remove();
     const apply=btn("Fill Wilma grades",()=>{}, "primary");
-    const capture=btn("Capture current Wilma grades",()=>{}, "");
-    foot.append(btn("Cancel",close),capture,apply);
+    foot.append(btn("Cancel",close),apply);
     let rows=[];
     const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.map(r=>r.cb),"Select all eligible students");
     const refresh=()=>{
@@ -1605,18 +1604,6 @@
       refresh();
     }
     source.onchange=draw;round.onchange=refresh;
-    capture.onclick=()=>{
-      try{
-        const current=wilmaTargets(),c=db.courses[source.value];
-        if(!c||current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma list changed. Reopen export.");
-        const counts=new Map();for(const r of rows)if(r.pick.value)counts.set(r.pick.value,(counts.get(r.pick.value)||0)+1);
-        const matched=rows.filter(r=>c.students[r.pick.value]&&counts.get(r.pick.value)===1);
-        if(!matched.length)return alert("No unique student matches.");
-        if(!confirm("Capture current visible Wilma grades for "+matched.length+" matched students in "+c.name+"? This replaces their previous snapshots, including blank grades. It does not change Wilma."))return;
-        for(const r of matched){c.students[r.pick.value].wilmaGradeSnapshot={grade:r.target.field.value.trim(),capturedAt:now()}}
-        c.updatedAt=now();save();alert("Captured "+matched.length+" student grade fields. View them in Statistics.");
-      }catch(e){alert("Capture stopped: "+e.message)}
-    };
     apply.onclick=()=>{
       refresh();const chosen=rows.filter(r=>r.cb.checked&&!r.cb.disabled);
       if(!chosen.length)return;
@@ -1670,7 +1657,7 @@
     controls.innerHTML="<h3>Statistics · select courses</h3>";
     const picks=document.createElement("div");picks.className="aa-stat-picks";
     const round=document.createElement("input");round.type="checkbox";round.checked=!!db.settings.statisticsRound;
-    const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up for projected Wilma grades");
+    const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up for Wilma grades");
     const mode=document.createElement("select");mode.className="aa-select";
     mode.innerHTML='<option value="all">All results</option><option value="course">Course grades</option><option value="exam">Individual exams / assessments</option><option value="wilma">Wilma grades</option>';
     controls.append(picks,roundLabel,document.createElement("br"),mode);
@@ -1706,21 +1693,20 @@
       const exams=assessments.flatMap(a=>hasParts(a)?[{name:a.name+" (combined)",a},...a.parts.map(p=>({name:a.name+" / "+p.name,a:p,part:true}))]:[{name:a.name,a}]);
       const rows=students.map(st=>{
         const result=calc(c,st);
-        const actual=String(st.wilmaGradeSnapshot?.grade||"");
         const values=exams.map(e=>{
           const r=e.part?e.a.results?.[st.id]:effectiveResult(e.a,st.id),max=e.part?num(e.a.maxPoints):effectiveMax(e.a);
           const points=r&&r.points!==null&&r.points!==undefined&&String(r.points).trim()!==""?num(r.points):NaN;
           const pct=Number.isFinite(points)&&max>0?points/max*100:null;
           return {points:Number.isFinite(points)?points:null,max,pct,grade:pct===null?"":gradeFor(c,pct)};
         });
-        return {st,result,actual,projected:result.pct==null?"":wilmaGrade(result.grade,round.checked),values};
+        return {st,result,projected:result.pct==null?"":wilmaGrade(result.grade,round.checked),values};
       });
       return {c,rows,exams};
     }
     function draw(){
       content.replaceChildren();const groups=[...selected].map(id=>db.courses[id]).filter(Boolean).map(build);
       if(!groups.length){content.textContent="Select at least one course.";return}
-      const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Active students only. Exam grades use the current course boundaries; missing exam results are excluded. Course grades use existing weights and missing-result policy. SD = population standard deviation; quartiles are interpolated. Numeric grade statistics use +/− as ±0.25 and ½ as +0.5. Non-numeric grades appear in distributions but not numeric summaries. Captured Wilma grades are snapshots of visible fields, not verified saved grades.";content.appendChild(note);
+      const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Active students only. Exam grades use the current course boundaries; missing exam results are excluded. Course grades use existing weights and missing-result policy. SD = population standard deviation; quartiles are interpolated. Numeric grade statistics use +/− as ±0.25 and ½ as +0.5. Non-numeric grades appear in distributions but not numeric summaries. Wilma grades are calculated from course grades using the same conversion as Wilma export; no grades are read from Wilma.";content.appendChild(note);
       const compare=card(content,"Course comparison");
       const measures=[
         ["Students",g=>g.rows.length],
@@ -1730,12 +1716,11 @@
         ["SD weighted %",g=>pretty(descriptiveStats(g.rows.map(r=>r.result.pct)).sd)],
         ["Mean course grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.result.grade))).mean)],
         ["Course grades available",g=>g.rows.filter(r=>r.result.grade).length],
-        ["Mean projected Wilma grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.projected))).mean)],
-        ["Mean captured Wilma grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.actual))).mean)],
-        ["Captured Wilma grades",g=>g.rows.filter(r=>r.actual).length]
+        ["Mean Wilma grade",g=>pretty(descriptiveStats(g.rows.map(r=>numericGrade(r.projected))).mean)],
+        ["Wilma grades available",g=>g.rows.filter(r=>r.projected).length]
       ];
       table(compare,["Measure",...groups.map(g=>g.c.name)],measures.map(([label,fn])=>[label,...groups.map(fn)]));
-      for(const [label,key] of [["Course grade distribution","course"],["Projected Wilma distribution","projected"],["Captured Wilma distribution","actual"]]){
+      for(const [label,key] of [["Course grade distribution","course"],["Wilma grade distribution","projected"]]){
         const d=card(content,label);gradeDistribution(d,groups.map(g=>({name:g.c.name,grades:g.rows.map(r=>key==="course"?r.result.grade:r[key])})));
         if(!d.querySelector("table"))d.append("No grades available.");
       }
@@ -1744,14 +1729,14 @@
         const {c,rows,exams}=g,section=card(grid,c.name);section.style.borderTop="4px solid "+courseColor(c);
         const stats=[];
         if(mode.value==="all"||mode.value==="course"){stats.push(statsRow("Weighted %",rows.map(r=>r.result.pct),rows.length),statsRow("Course grade",rows.map(r=>numericGrade(r.result.grade)),rows.length))}
-        if(mode.value==="all"||mode.value==="wilma"){stats.push(statsRow("Wilma projected",rows.map(r=>numericGrade(r.projected)),rows.length),statsRow("Wilma captured",rows.map(r=>numericGrade(r.actual)),rows.length))}
+        if(mode.value==="all"||mode.value==="wilma"){stats.push(statsRow("Wilma grade",rows.map(r=>numericGrade(r.projected)),rows.length))}
         if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){stats.push(statsRow(exams[i].name+" · %",rows.map(r=>r.values[i].pct),rows.length),statsRow(exams[i].name+" · grade",rows.map(r=>numericGrade(r.values[i].grade)),rows.length))}
         table(section,headers,stats);
         const h=document.createElement("h3");h.textContent="Individual student results";section.appendChild(h);
         const cols=["Student"],getters=[r=>r.st.canonicalName];
         if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){cols.push(exams[i].name+" · score / grade");getters.push(r=>{const v=r.values[i];return v.pct==null?"—":pretty(v.points)+"/"+pretty(v.max)+" · "+pretty(v.pct)+"% · "+(v.grade||"—")})}
         if(mode.value==="all"||mode.value==="course"){cols.push("Weighted %","Course grade");getters.push(r=>pretty(r.result.pct),r=>r.result.grade||"—")}
-        if(mode.value==="all"||mode.value==="wilma"){cols.push("Wilma projected","Wilma captured","Captured date");getters.push(r=>r.projected||"—",r=>r.actual||"—",r=>r.st.wilmaGradeSnapshot?.capturedAt?.slice(0,10)||"—")}
+        if(mode.value==="all"||mode.value==="wilma"){cols.push("Wilma grade");getters.push(r=>r.projected||"—")}
         table(section,cols,rows.map(r=>getters.map(fn=>fn(r))));
         if(mode.value==="all"||mode.value==="exam")for(let i=0;i<exams.length;i++){const d=card(section,exams[i].name+" · grade distribution");gradeDistribution(d,[{name:"Students",grades:rows.map(r=>r.values[i].grade)}]);if(!d.querySelector("table"))d.append("No grades available.")}
       }
