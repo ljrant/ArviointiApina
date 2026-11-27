@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.17.1-beta.1
+// @version      0.17.2-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.17.1-beta.1";
+  const APP_VERSION="0.17.2-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1507,9 +1507,10 @@
   function wilmaTargets(){
     const form=document.querySelector("#grading-form");
     if(!form)throw Error("Wilma grading form not found.");
-    const cells=[...form.querySelectorAll("#header-left-duplicate td.name[id]")];
-    const fields=[...form.querySelectorAll("#grading input[name]")].filter(el=>/^pk\d+_arv\d+$/.test(el.name));
-    if(!cells.length||!fields.length)throw Error("Wilma student or grade fields not found.");
+    const cells=[...document.querySelectorAll("#header-left-duplicate td.name[id]")];
+    const fields=[...document.querySelectorAll("#grading input[name]")].filter(el=>/^pk\d+_arv\d+$/.test(el.name));
+    if(!cells.length||!fields.length)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields. No grades changed.");
+    if(fields.some(el=>el.form!==form))throw Error("Grade fields are not associated with the expected Wilma form. No grades changed.");
     const seen=new Set(),out=[];
     for(const cell of cells){
       const id=cell.id.match(/^sid(\d+)$/)?.[1];
