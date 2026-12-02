@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.18.1-beta.2
+// @version      0.18.1-beta.3
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.18.1-beta.2";
+  const APP_VERSION="0.18.1-beta.3";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -2816,12 +2816,11 @@
   async function setupGradingListPicker(force=false){
     if(!IS_GRADING_LIST)return;
     const nativeTable=document.querySelector("#held-exams")||[...document.querySelectorAll("table")].find(t=>!t.closest("#aa-grading-manager,#aa-root")&&[...t.querySelectorAll("a[href]")].some(a=>/^\/school\/(?:review|grading)\/[^/]+/.test(new URL(a.href,location.href).pathname)));
-    if(!nativeTable)return;
+    if(!nativeTable&&!document.body)return;
 
     // Keep existing manager visible during refresh.
 
-    const rawRows=[...nativeTable.querySelectorAll("tbody tr")];
-    if(!rawRows.length&&!nativeTable.querySelector("a[href]"))return;
+    const rawRows=[...(nativeTable?.querySelectorAll("tbody tr")||[])];
 
     const heldMeta=await Promise.race([gradingHeldExamMeta(),new Promise(resolve=>setTimeout(()=>resolve(new Map()),4000))]);
     const items=[];
@@ -2872,7 +2871,7 @@
     const signature=items.map(x=>x.reviewPath+"|"+x.title+"|"+x.date).join("||");
     const existing=document.querySelector("#aa-grading-manager");
     if(!force&&existing?.dataset.signature===signature)return;
-    existing?.remove();
+    const selection=new Map([...existing?.querySelectorAll("tbody tr[data-review-path]")||[]].map(tr=>[tr.dataset.reviewPath,{checked:tr.querySelector(".aa-batch-check")?.checked,group:tr.querySelector(".aa-add-group-select")?.value}]));
 
     const manager=document.createElement("div");manager.id="aa-grading-manager";manager.dataset.signature=signature;
     const bar=document.createElement("div");bar.className="aa-manager-bar";
@@ -2887,7 +2886,8 @@
     toggleManager.onclick=()=>{
       db.settings.gradingManagerCollapsed=!db.settings.gradingManagerCollapsed;
       save();
-      setupGradingListPicker(true);
+      managerBody.hidden=!!db.settings.gradingManagerCollapsed;
+      toggleManager.textContent=managerBody.hidden?"▼":"▲";
     };
     const courseSelect=document.createElement("select");courseSelect.className="aa-select";
     for(const crs of Object.values(db.courses).sort((a,b)=>a.name.localeCompare(b.name,"fi"))){
@@ -2988,6 +2988,7 @@
         const o=document.createElement("option");
         o.value="group:"+i;o.textContent="Multipart "+i;add.appendChild(o);
       }
+      const prev=selection.get(item.reviewPath);if(prev){cb.checked=!!prev.checked;if(prev.group)add.value=prev.group;}
       return{item,cb,add,row:null};
     });
 
@@ -3029,8 +3030,9 @@
       });
 
       tbody.innerHTML="";
+      if(!sorted.length){const td=tbody.insertRow().insertCell();td.colSpan=5;td.textContent=items.length?"No exams match these filters.":"No exams detected yet. Use Retry.";}
       for(const state of sorted){
-        const item=state.item,tr=document.createElement("tr");state.row=tr;
+        const item=state.item,tr=document.createElement("tr");state.row=tr;tr.dataset.reviewPath=item.reviewPath;
         const n=document.createElement("td");n.className="aa-manager-exam";n.textContent=item.title;
         const d=document.createElement("td");d.textContent=item.date||"—";
         const sel=document.createElement("td");sel.className="aa-manager-select";
@@ -3063,8 +3065,8 @@
     }
 
     draw();
-    if(!items.length){const tr=tbody.insertRow(),td=tr.insertCell();td.colSpan=5;td.textContent="No exams detected. Reload the page or retry.";td.append(" ",btn("Retry",()=>{gradingHeldExamMetaPromise=null;setupGradingListPicker(true).catch(console.error)}));}
-    nativeTable.parentElement?.insertBefore(manager,nativeTable);
+    bar.appendChild(btn("Retry / show exams",()=>{db.settings.gradingManagerCollapsed=false;db.settings.gradingListNameFilter="";db.settings.gradingListSchoolYear="__all__";save();gradingHeldExamMetaPromise=null;setupGradingListPicker(true).catch(console.error)}));
+    if(existing?.isConnected)existing.replaceWith(manager);else if(nativeTable?.parentElement)nativeTable.parentElement.insertBefore(manager,nativeTable);else (document.querySelector("main")||document.body).prepend(manager);
   }
 
   function chooseAssessmentDestination(c){
@@ -3189,7 +3191,7 @@
     });
   }
 
-  ensureRoot();render();
+  try{ensureRoot();render()}catch(error){console.error("ArviointiApina startup:",error)}
 
   if(IS_GRADING_LIST){
     let gradingPickerTimer=null;
@@ -3198,11 +3200,12 @@
     const observer=new MutationObserver(()=>{
       clearTimeout(gradingPickerTimer);
       gradingPickerTimer=setTimeout(()=>{
-        if(!document.querySelector("#aa-grading-manager"))installPicker();
+        if(!document.querySelector("#aa-grading-manager")||!document.querySelector("#aa-grading-manager tbody tr[data-review-path]")){if(document.querySelector("#held-exams tbody tr"))installPicker();}
       },120);
     });
     observer.observe(document.documentElement,{childList:true,subtree:true});
     setTimeout(installPicker,1500);
     setTimeout(installPicker,5000);
+    setTimeout(installPicker,12000);
   }
 })();
