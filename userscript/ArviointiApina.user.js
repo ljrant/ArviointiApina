@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.2
+// @version      0.19.0-beta.3
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.2";
+  const APP_VERSION="0.19.0-beta.3";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1078,15 +1078,15 @@
           const setter=Object.getOwnPropertyDescriptor(field instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value")?.set;
           if(setter)setter.call(field,x.g);else field.value=x.g;
           field.dispatchEvent(new Event("input",{bubbles:true}));
-          await sleep(100);
+          await sleep(20);
           field.dispatchEvent(new Event("change",{bubbles:true}));
           field.blur();
           // Let OmaAbitti's debounced autosave finish before changing another row.
-          await sleep(1500);
+          await sleep(250);
           if(String(field.value??"").trim()===x.g)n++;else skipped++;
         }
         apply.textContent="Finishing saves…";
-        await sleep(2000);
+        await sleep(750);
         overlay.remove();
         alert(n+" grade fields updated; "+skipped+" skipped or changed. Reload the page to verify that OmaAbitti saved all grades.");
       }catch(error){
