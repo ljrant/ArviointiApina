@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.6
+// @version      0.19.0-beta.7
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.6";
+  const APP_VERSION="0.19.0-beta.7";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1028,6 +1028,40 @@
     if(raw===null)return;
     try{if(raw.trim())a.gradeBoundaries=validateBoundaries(JSON.parse(raw));else delete a.gradeBoundaries;save();render()}catch(e){alert(e.message)}
   }
+  function reviewDifferences(p){
+    const c=p.course,a=p.part||p.assessment,students=Object.values(c.students||{}),differences=[],matched=new Set();
+    for(const row of document.querySelectorAll("#scoreTable tbody tr.student")){
+      const field=row.querySelector(".gradingText"),paper=field?.getAttribute("data-answer-paper-id"),name=studentNameFromRow(row),e=email(row.querySelector(".email")?.textContent);
+      const candidates=students.filter(st=>{const r=a.results?.[st.id];return (paper&&String(r?.answerPaperId||"")===paper)||(e&&(st.emails||[]).map(email).includes(e))||(name&&names(st).some(n=>wilmaNameKey(n)===wilmaNameKey(name)))});
+      if(candidates.length!==1||matched.has(candidates[0].id)){differences.push({name,kind:"Unmatched / ambiguous",abitti:"",book:""});continue}
+      const st=candidates[0];matched.add(st.id);
+      const actual=scoreNumber(row.querySelector(".totalScore")?.textContent),stored=scoreNumber(effectiveResult(a,st.id)?.points);
+      const actualGrade=String(field?.value??"").trim(),storedGrade=assessmentGrade(c,a,st.id,p.part?p.assessment:null);
+      if(Number.isFinite(actual)!==Number.isFinite(stored)||(Number.isFinite(actual)&&Math.abs(actual-stored)>0.00001))differences.push({name,kind:"Points",abitti:fmt(actual,2)||"—",book:fmt(stored,2)||"—"});
+      if(field&&actualGrade!==storedGrade)differences.push({name,kind:"Exam grade",abitti:actualGrade||"—",book:storedGrade||"—"});
+    }
+    const max=detectMaxPointsFromPage()?.value,storedMax=effectiveMax(a);
+    if(max>0&&Math.abs(max-storedMax)>0.00001)differences.push({name:a.name,kind:"Maximum points",abitti:fmt(max,2),book:fmt(storedMax,2)});
+    return differences;
+  }
+  function showReviewDifferences(){
+    const placements=placementsForReviewPath(location.pathname);
+    const overlay=document.createElement("div");overlay.className="aa-modal-overlay";
+    const modal=document.createElement("div");modal.className="aa-modal aa-modal-wide";
+    const head=document.createElement("div");head.className="aa-modal-head";head.textContent="OmaAbitti / gradebook differences";
+    const body=document.createElement("div");body.className="aa-modal-body";
+    const note=document.createElement("p");note.textContent="Comparison of currently visible OmaAbitti values with the gradebook. No values are overwritten automatically.";body.appendChild(note);
+    for(const p of placements){
+      const h=document.createElement("h3");h.textContent=p.course.name+" / "+(p.part||p.assessment).name;body.appendChild(h);
+      const differences=reviewDifferences(p);
+      if(!differences.length){body.append("No differences detected.");continue}
+      const table=document.createElement("table");table.className="aa-table";table.innerHTML="<thead><tr><th>Student / exam</th><th>Difference</th><th>OmaAbitti</th><th>Gradebook</th></tr></thead>";
+      const tbody=document.createElement("tbody");for(const d of differences){const tr=tbody.insertRow();for(const v of [d.name,d.kind,d.abitti,d.book])tr.insertCell().textContent=v}table.appendChild(tbody);body.appendChild(table);
+    }
+    const foot=document.createElement("div");foot.className="aa-modal-foot";
+    foot.append(btn("Close",()=>overlay.remove()),btn("Import current points",()=>{overlay.remove();importDialog()}),btn("Fill exam grades",()=>{overlay.remove();fillAbittiExamGrades()},"primary"));
+    modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);
+  }
   function syncReviewGradeButton(){
     if(!IS_ABITTI)return;
     const placements=placementsForReviewPath(location.pathname);
@@ -1035,19 +1069,35 @@
     if(!placements.length){existing?.remove();return}
     const table=document.querySelector("#scoreTable");
     const heading=document.querySelector("h1.exam-name")||document.querySelector(".exam-name");
-    const anchor=table||heading;
-    if(!anchor?.parentElement)return;
-    const label="Fill exam grades";
-    const title="ArviointiApina · "+placements.map(p=>p.course.name+" / "+p.assessment.name+(p.part?" / "+p.part.name:"")).join("; ");
-    if(existing){existing.title=title;return}
-    const bar=document.createElement("div");bar.id="aa-review-fill-grades";
-    bar.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;padding:8px 10px;background:#f5f8f6;border:1px solid #aebbb5;border-radius:7px;color:#24362f";
-    bar.title=title;
+    const anchor=table||heading;if(!anchor?.parentElement)return;
+    const loaded=!!table?.querySelector("tbody tr.student");
+    const models=placements.map(p=>{
+      const a=p.part||p.assessment;
+      return {p,max:effectiveMax(a),weight:p.assessment.defaultWeight,effect:p.part?partEffect(p.part):null,boundaries:assessmentBoundaries(p.course,a,p.part?p.assessment:null),method:p.course.grading?.calculationMethod||"points",differences:loaded?reviewDifferences(p):[]};
+    });
+    const signature=JSON.stringify(models.map(m=>[m.p.course.id,m.p.course.name,m.p.assessment.id,m.p.assessment.name,m.p.part?.name,m.max,m.weight,m.effect,m.boundaries,m.method,m.differences,loaded]));
+    if(existing?.dataset.signature===signature)return;
+    const bar=document.createElement("div");bar.id="aa-review-fill-grades";bar.dataset.signature=signature;
+    bar.style.cssText="margin:8px 0;padding:10px;background:#f5f8f6;border:1px solid #aebbb5;border-radius:7px;color:#24362f";
+    const controls=document.createElement("div");controls.className="aa-toolbar";
     const brand=document.createElement("strong");brand.textContent="ArviointiApina";
-    const action=btn(label,()=>{if(!document.querySelector("#scoreTable tbody tr.student"))return alert("Exam results are still loading.");fillAbittiExamGrades()},"primary");
-    const info=document.createElement("span");info.className="aa-muted aa-small";info.textContent="Exam in gradebook";
-    bar.append(brand,action,info);
-    if(table)table.parentElement.insertBefore(bar,table);else heading.insertAdjacentElement("afterend",bar);
+    const action=btn("Fill exam grades",()=>{if(!document.querySelector("#scoreTable tbody tr.student"))return alert("Exam results are still loading.");fillAbittiExamGrades()},"primary");
+    controls.append(brand,action,btn("Exam settings",()=>editExamPlacements(location.pathname,heading?.textContent?.trim()||"OmaAbitti exam")));
+    const count=models.reduce((sum,m)=>sum+m.differences.length,0);
+    if(loaded){const diff=btn(count?count+" differences — review":"No differences detected",showReviewDifferences);if(count){diff.style.color="#9a2626";diff.style.fontWeight="bold"}controls.appendChild(diff)}
+    bar.appendChild(controls);
+    for(const m of models){
+      const {p}=m,a=p.part||p.assessment;
+      const line=document.createElement("div");line.className="aa-toolbar";line.style.borderLeft="4px solid "+courseColor(p.course);line.style.paddingLeft="8px";
+      const label=document.createElement("strong");label.textContent=p.course.name+" / "+a.name;
+      const summary=document.createElement("span");summary.textContent="Max "+fmt(m.max,2)+" pts · Weight "+fmt(num(m.weight),2)+"%"+(m.effect==null?"":" · Part effect "+fmt(m.effect,2))+" · Course: "+(m.method==="grades"?"weighted grades":"weighted points");
+      line.append(label,summary,btn("Grade boundaries",()=>editAssessmentBoundaries(p.course,a,p.part?p.assessment:null)));
+      const details=document.createElement("details");const title=document.createElement("summary");title.textContent="Grade boundaries ("+(a.gradeBoundaries?"exam-specific":"inherited")+")";details.appendChild(title);
+      const values=document.createElement("div");values.textContent=Object.entries(m.boundaries).sort((a,b)=>num(b[1])-num(a[1])).map(([g,t])=>g+" ≥ "+fmt(num(t),2)+"%").join(" · ");details.appendChild(values);
+      bar.append(line,details);
+    }
+    if(models.length>1&&new Set(models.map(m=>JSON.stringify([m.max,m.boundaries,m.weight,m.effect]))).size>1){const warning=document.createElement("p");warning.style.color="#9a2626";warning.textContent="This exam has different settings in different gradebook courses. Each course is independent.";bar.appendChild(warning)}
+    if(existing)existing.replaceWith(bar);else if(table)table.parentElement.insertBefore(bar,table);else heading.insertAdjacentElement("afterend",bar);
   }
   function fillAbittiExamGrades(){
     const detected=detectExam();if(!detected?.students.length)return alert("No exam results detected.");
@@ -1131,7 +1181,7 @@
       const errors=rows.filter(x=>/^(HTTP [45]|Unconfirmed|Unexpected|Skipped)/.test(x.status.textContent));
       if(errors.length){const details=document.createElement("details");const title=document.createElement("summary");title.textContent="Failed / skipped details";details.appendChild(title);for(const x of errors){const line=document.createElement("div");line.textContent=(x.st?.canonicalName||"Student")+": "+x.status.textContent;details.appendChild(line)}report.appendChild(details)}
       report.append(btn("Reload and verify",()=>location.reload(),"primary"),btn("Close",()=>report.remove()));
-      document.body.appendChild(report);
+      document.body.appendChild(report);syncReviewGradeButton();
     };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);draw();
   }
@@ -2737,7 +2787,7 @@
           const effect=document.createElement("input");effect.className="aa-input aa-result-input";effect.value=partEffect(p);
           mtd.appendChild(max);etd.appendChild(effect);rtd.textContent=Object.keys(p.results||{}).length;
           actions.append(
-            btn("Edit scores",()=>editPartScores(c,a,p)),
+            btn("Grade boundaries",()=>editAssessmentBoundaries(c,p,a)),btn("Edit scores",()=>editPartScores(c,a,p)),
             btn("Remove from course",()=>{
               if(!confirm('Remove "'+p.name+'" from '+c.name+'? Student results for this exam in this course will be removed.'))return;
               removeExamPlacement(c,{course:c,assessment:a,part:p});save();overlay.remove();render();setupGradingListPicker(true);
@@ -2752,7 +2802,7 @@
         const max=document.createElement("input");max.className="aa-input aa-result-input";max.value=a.maxPoints;
         mtd.appendChild(max);etd.textContent="—";rtd.textContent=Object.keys(a.results||{}).length;
         actions.append(
-          btn("Edit scores",()=>manageAssessmentStudents(c,a)),
+          btn("Grade boundaries",()=>editAssessmentBoundaries(c,a)),btn("Edit scores",()=>manageAssessmentStudents(c,a)),
           btn("Remove from course",()=>{
             if(!confirm('Remove "'+a.name+'" from '+c.name+'?'))return;
             removeExamPlacement(c,{course:c,assessment:a,part:null});save();overlay.remove();render();setupGradingListPicker(true);
@@ -2768,6 +2818,7 @@
     const foot=document.createElement("div");foot.className="aa-modal-foot";
     const close=()=>overlay.remove();
     foot.append(btn("Cancel",close),btn("Save changes",()=>{
+      for(const block of blocks){if(db.courses[block.c.id]!==block.c||block.c.assessments[block.a.id]!==block.a)return alert("Gradebook changed in another tab. Close and reopen exam settings.");if(!(scoreNumber(block.weight.value)>=0))return alert("Invalid weight.");for(const edit of block.partEdits){if(!(scoreNumber(edit.max.value)>0))return alert("Invalid maximum.");if(edit.p&&!(scoreNumber(edit.effect.value)>=0))return alert("Invalid part effect.")}}
       for(const block of blocks){
         const w=num(block.weight.value);if(!(w>=0))return alert("Invalid assessment weight for "+block.c.name+".");
         block.a.defaultWeight=w;
@@ -3355,6 +3406,8 @@
       setTimeout(()=>{reviewButtonScheduled=false;updateReviewButton()},100);
     });
     reviewObserver.observe(document.body,{childList:true,subtree:true});
+    document.addEventListener("change",e=>{if(e.target?.matches?.(".gradingText"))updateReviewButton()});
+    document.addEventListener("input",e=>{if(e.target?.matches?.(".gradingText"))updateReviewButton()});
   }
   if(IS_GRADING_LIST){
     let gradingPickerTimer=null;
