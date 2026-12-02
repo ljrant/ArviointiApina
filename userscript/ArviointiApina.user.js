@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.7
+// @version      0.19.0-beta.8
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.7";
+  const APP_VERSION="0.19.0-beta.8";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1038,7 +1038,9 @@
       const actual=scoreNumber(row.querySelector(".totalScore")?.textContent),stored=scoreNumber(effectiveResult(a,st.id)?.points);
       const actualGrade=String(field?.value??"").trim(),storedGrade=assessmentGrade(c,a,st.id,p.part?p.assessment:null);
       if(Number.isFinite(actual)!==Number.isFinite(stored)||(Number.isFinite(actual)&&Math.abs(actual-stored)>0.00001))differences.push({name,kind:"Points",abitti:fmt(actual,2)||"—",book:fmt(stored,2)||"—"});
-      if(field&&actualGrade!==storedGrade)differences.push({name,kind:"Exam grade",abitti:actualGrade||"—",book:storedGrade||"—"});
+      if(field&&actualGrade!==storedGrade){
+        differences.push({name,kind:!actualGrade?"Mark missing in Abitti":!storedGrade?"Mark missing in gradebook":"Exam mark differs",abitti:actualGrade||"—",book:storedGrade||"—",mark:true,paper,studentId:st.id});
+      }
     }
     const max=detectMaxPointsFromPage()?.value,storedMax=effectiveMax(a);
     if(max>0&&Math.abs(max-storedMax)>0.00001)differences.push({name:a.name,kind:"Maximum points",abitti:fmt(max,2),book:fmt(storedMax,2)});
@@ -1083,8 +1085,14 @@
     const brand=document.createElement("strong");brand.textContent="ArviointiApina";
     const action=btn("Fill exam grades",()=>{if(!document.querySelector("#scoreTable tbody tr.student"))return alert("Exam results are still loading.");fillAbittiExamGrades()},"primary");
     controls.append(brand,action,btn("Exam settings",()=>editExamPlacements(location.pathname,heading?.textContent?.trim()||"OmaAbitti exam")));
-    const count=models.reduce((sum,m)=>sum+m.differences.length,0);
-    if(loaded){const diff=btn(count?count+" differences — review":"No differences detected",showReviewDifferences);if(count){diff.style.color="#9a2626";diff.style.fontWeight="bold"}controls.appendChild(diff)}
+    const count=models.reduce((sum,m)=>sum+m.differences.length,0),markCount=models.reduce((sum,m)=>sum+m.differences.filter(d=>d.mark).length,0);
+    if(loaded){
+      const diff=btn(count?count+" differences — review":"No differences detected",showReviewDifferences);
+      if(count){diff.style.color="#9a2626";diff.style.fontWeight="bold"}controls.appendChild(diff);
+      const markStatus=document.createElement("strong");
+      markStatus.textContent=markCount?markCount+" exam mark differences":models.some(m=>m.differences.some(d=>d.kind==="Unmatched / ambiguous"))?"Marks: some students could not be compared":"No mark differences among matched students";
+      markStatus.style.color=markCount?"#9a2626":"#285946";controls.appendChild(markStatus);
+    }
     bar.appendChild(controls);
     for(const m of models){
       const {p}=m,a=p.part||p.assessment;
@@ -1095,6 +1103,7 @@
       const details=document.createElement("details");const title=document.createElement("summary");title.textContent="Grade boundaries ("+(a.gradeBoundaries?"exam-specific":"inherited")+")";details.appendChild(title);
       const values=document.createElement("div");values.textContent=Object.entries(m.boundaries).sort((a,b)=>num(b[1])-num(a[1])).map(([g,t])=>g+" ≥ "+fmt(num(t),2)+"%").join(" · ");details.appendChild(values);
       bar.append(line,details);
+      if(loaded){const marks=m.differences.filter(d=>d.mark);if(marks.length){const markTable=document.createElement("table");markTable.className="aa-table";markTable.innerHTML="<thead><tr><th>Student</th><th>Abitti mark</th><th>Gradebook mark</th><th>Status</th></tr></thead>";const tb=document.createElement("tbody");for(const d of marks){const tr=tb.insertRow();for(const v of [d.name,d.abitti,d.book,d.kind])tr.insertCell().textContent=v;tr.style.background="#fff1ed"}markTable.appendChild(tb);bar.appendChild(markTable)}}
     }
     if(models.length>1&&new Set(models.map(m=>JSON.stringify([m.max,m.boundaries,m.weight,m.effect]))).size>1){const warning=document.createElement("p");warning.style.color="#9a2626";warning.textContent="This exam has different settings in different gradebook courses. Each course is independent.";bar.appendChild(warning)}
     if(existing)existing.replaceWith(bar);else if(table)table.parentElement.insertBefore(bar,table);else heading.insertAdjacentElement("afterend",bar);
@@ -3408,6 +3417,7 @@
     reviewObserver.observe(document.body,{childList:true,subtree:true});
     document.addEventListener("change",e=>{if(e.target?.matches?.(".gradingText"))updateReviewButton()});
     document.addEventListener("input",e=>{if(e.target?.matches?.(".gradingText"))updateReviewButton()});
+    document.addEventListener("focusin",e=>{if(e.target?.matches?.(".gradingText"))updateReviewButton()});
   }
   if(IS_GRADING_LIST){
     let gradingPickerTimer=null;
