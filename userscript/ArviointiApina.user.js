@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.8
+// @version      0.19.0-beta.9
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.8";
+  const APP_VERSION="0.19.0-beta.9";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1747,6 +1747,20 @@
     return String(value||"").normalize("NFC").toLocaleLowerCase("fi").replace(/[,]/g," ").replace(/\s+/g," ").trim().split(" ").sort().join(" ");
   }
 
+  // Adapted from OpenApuri's recipient list matching (token order independent,
+  // 65% edit similarity + 35% shared tokens). Wilma export uses only course students.
+  function wilmaMatchTokens(value){
+    const cleaned=String(value||"").replace(/\u00a0/g," ").replace(/(?:^|[\s,|–—-]+)(?:opiskelija|oppilas|student|opettaja|teacher|henkilökunta|staff)\b.*$/i,"").trim();
+    return cleaned.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLocaleLowerCase("fi").replace(/[^a-z0-9 ]/g," ").split(/\s+/).filter(Boolean).sort().join(" ");
+  }
+  function wilmaMatchScore(a,b){
+    const x=wilmaMatchTokens(a),y=wilmaMatchTokens(b);if(!x||!y)return 0;if(x===y)return 1;
+    let row=Array.from({length:y.length+1},(_,i)=>i);
+    for(let i=1;i<=x.length;i++){let p=row[0];row[0]=i;for(let j=1;j<=y.length;j++){let v=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,p+(x[i-1]===y[j-1]?0:1));p=v}}
+    const xt=x.split(" "),yt=y.split(" "),shared=xt.filter(z=>yt.includes(z)).length/Math.max(xt.length,yt.length);
+    return Math.max(0,Math.min(1,.65*(1-row[y.length]/Math.max(x.length,y.length))+.35*shared));
+  }
+  function wilmaMatchColor(score){return score>=.90?"#176438":score>=.75?"#806000":score>=.50?"#9a4f15":"#a32121"}
   function openWilmaExport(initialCourse){
     let targets;
     try{targets=wilmaTargets()}catch(e){alert(e.message);return}
@@ -1763,18 +1777,18 @@
     const round=document.createElement("input");round.type="checkbox";
     const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up (7½ → 8)");
     controls.append("Source course: ",source,roundLabel);
-    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Only selected, uniquely matched students are filled. Uncertain matches require manual selection. Existing differing grades require individual confirmation. Review and save the grades in Wilma yourself.";
+    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri-style matching, including aliases and reversed name order. Scores are similarity, not identity probabilities. Unique matches of at least 90% are preselected; lower scores and near ties (within 5 percentage points) require manual selection. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself.";
     body.append(controls,note);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
-    table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Weighted result</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
+    table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Match</th><th>Weighted result</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
     const tbody=document.createElement("tbody");table.appendChild(tbody);wrap.appendChild(table);body.appendChild(wrap);
     const foot=document.createElement("div");foot.className="aa-modal-foot";
     const close=()=>overlay.remove();
     const apply=btn("Fill Wilma grades",()=>{}, "primary");
     foot.append(btn("Cancel",close),apply);
     let rows=[];
-    const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.map(r=>r.cb),"Select all eligible students");
+    const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.filter(r=>r.manuallyConfirmed||(!r.nearTie&&r.ranked[0]?.st.id===r.pick.value&&r.ranked[0]?.score>=.90)).map(r=>r.cb),"Select all high-confidence or individually confirmed students");
     const refresh=()=>{
       const c=db.courses[source.value];
       const used=new Map();
@@ -1787,6 +1801,8 @@
         r.original.textContent=x?.grade||"—";r.next.textContent=grade||"—";
         const old=r.target.field.value.trim();
         r.existing.textContent=old||"—";
+        const match=r.ranked.find(o=>o.st.id===r.pick.value);const score=match?.score||0;
+        r.matchCell.textContent=st?Math.round(score*100)+"%"+(r.nearTie&&r.pick.value===r.ranked[0]?.st.id?" · near tie":""):"—";r.matchCell.style.color=st?wilmaMatchColor(score):"";r.matchCell.style.fontWeight="bold";
         const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old?"Confirm replacement":"Ready";
         r.status.textContent=reason;r.cb.disabled=reason!=="Ready"&&reason!=="Confirm replacement";
         if(r.cb.disabled)r.cb.checked=false;
@@ -1802,14 +1818,15 @@
         const tr=document.createElement("tr"),cb=document.createElement("input");cb.type="checkbox";
         const pick=document.createElement("select");pick.className="aa-select";
         const none=document.createElement("option");none.value="";none.textContent="— Select student —";pick.appendChild(none);
-        const matches=students.filter(st=>names(st).some(n=>wilmaNameKey(n)===wilmaNameKey(target.name)));
-        for(const st of students){const o=document.createElement("option");o.value=st.id;o.textContent=st.canonicalName;pick.appendChild(o)}
-        if(matches.length===1){pick.value=matches[0].id;cb.checked=true}
+        const ranked=students.map(st=>({st,score:Math.max(0,...names(st).map(n=>wilmaMatchScore(target.name,n)))})).sort((a,b)=>b.score-a.score||a.st.canonicalName.localeCompare(b.st.canonicalName,"fi"));
+        const best=ranked[0],runner=ranked[1],nearTie=!!(best&&runner&&best.score-runner.score<=.05+1e-9);
+        for(const {st,score} of ranked){const o=document.createElement("option");o.value=st.id;o.textContent=Math.round(score*100)+"% · "+st.canonicalName;pick.appendChild(o)}
+        if(best){pick.value=best.st.id;cb.checked=best.score>=.90&&!nearTie}
         const td=value=>{const el=document.createElement("td");if(typeof value==="string")el.textContent=value;else el.appendChild(value);tr.appendChild(el);return el};
         td(cb);td(target.name);td(pick);
-        const pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
-        rows.push({target,cb,pick,pct,original,existing,next,status,grade:""});
-        pick.onchange=()=>{cb.checked=false;refresh()};cb.onchange=refresh;
+        const matchCell=td(""),pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
+        rows.push({target,cb,pick,matchCell,ranked,nearTie,pct,original,existing,next,status,grade:""});
+        pick.onchange=()=>{cb.checked=false;const row=rows.find(r=>r.cb===cb);row.manuallyConfirmed=false;refresh()};cb.onchange=()=>{const row=rows.find(r=>r.cb===cb);row.manuallyConfirmed=cb.checked;refresh()};
         tbody.appendChild(tr);
       }
       refresh();
