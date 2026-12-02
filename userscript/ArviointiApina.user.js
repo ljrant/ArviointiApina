@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.10
+// @version      0.19.0-beta.11
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.10";
+  const APP_VERSION="0.19.0-beta.11";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1734,8 +1734,9 @@
       // The exact suffix is not used as a student identifier.
       const candidates=fields.filter(el=>el.name.match(/^pk(\d+)_arv/i)?.[1]===id);
       if(candidates.length!==1)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields; student identifiers do not uniquely correspond. No grades changed.");
-      const clone=cell.cloneNode(true);clone.querySelectorAll("img,svg,button,i").forEach(el=>el.remove());
-      const name=clone.textContent.replace(/\s+/g," ").trim();
+      const links=[...cell.querySelectorAll("a[href]")].filter(link=>{try{const u=new URL(link.getAttribute("href"),location.origin);return u.origin===location.origin&&u.pathname.replace(/\/$/,"")==="/profiles/students/"+id}catch{return false}});
+      const clone=(links[0]||cell).cloneNode(true);clone.querySelectorAll("img,svg,button,i").forEach(el=>el.remove());
+      const name=wilmaRecipientMatcher.personNameFromLink(clone,{type:"student"});
       if(!name)throw Error("A Wilma student name is missing.");
       out.push({id,name,field:candidates[0],cell});
     }
@@ -1749,17 +1750,60 @@
 
   // Adapted from OpenApuri's recipient list matching (token order independent,
   // 65% edit similarity + 35% shared tokens). Wilma export uses only course students.
-  function wilmaMatchTokens(value){
-    const cleaned=String(value||"").replace(/\u00a0/g," ").replace(/(?:^|[\s,|–—-]+)(?:opiskelija|oppilas|student|opettaja|teacher|henkilökunta|staff)\b.*$/i,"").trim();
-    return cleaned.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLocaleLowerCase("fi").replace(/[^a-z0-9 ]/g," ").split(/\s+/).filter(Boolean).sort().join(" ");
-  }
-  function wilmaMatchScore(a,b){
-    const x=wilmaMatchTokens(a),y=wilmaMatchTokens(b);if(!x||!y)return 0;if(x===y)return 1;
-    let row=Array.from({length:y.length+1},(_,i)=>i);
-    for(let i=1;i<=x.length;i++){let p=row[0];row[0]=i;for(let j=1;j<=y.length;j++){let v=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,p+(x[i-1]===y[j-1]?0:1));p=v}}
-    const xt=x.split(" "),yt=y.split(" "),shared=xt.filter(z=>yt.includes(z)).length/Math.max(xt.length,yt.length);
-    return Math.max(0,Math.min(1,.65*(1-row[y.length]/Math.max(x.length,y.length))+.35*shared));
-  }
+  const wilmaRecipientMatcher=(()=>{
+const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('fi').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+        const tokens=x=>norm(x).split(' ').filter(Boolean).sort().join(' ');
+        const clean=x=>String(x||'').trim().replace(/^([^,]+),\s*(.+)$/,'$2 $1');
+        const dist=(a,b)=>{a=tokens(a);b=tokens(b);let row=Array.from({length:b.length+1},(_,i)=>i);for(let i=1;i<=a.length;i++){let p=row[0];row[0]=i;for(let j=1;j<=b.length;j++){let v=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,p+(a[i-1]===b[j-1]?0:1));p=v}}return row[b.length]};
+        const score=(a,b)=>{const x=tokens(a),y=tokens(b);if(!x||!y)return 0;if(x===y)return 1;const shared=x.split(' ').filter(z=>y.split(' ').includes(z)).length/Math.max(x.split(' ').length,y.split(' ').length);return 0.65*(1-dist(a,b)/Math.max(x.length,y.length))+0.35*shared};
+        // Keep only personal names for score calculations. Directory links can
+        // render extra staff codes, role badges and role descriptions as text.
+        const roleWords=/(?:opiskelija|oppilas|opettaja|opettajat|opettaja\s*\/\s*henkilökunta|muu\s+henkilökunta|henkilökunta|henkilöstö|staff|teacher|student)/i;
+        const stripDisplayMetadata=(text,staff=false)=>{
+          let value=String(text||'').replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
+          // Cut at the first role marker, including when more decorations follow.
+          const role=roleWords.exec(value);
+          const hadRole=Boolean(role);
+          if(role)value=value.slice(0,role.index).replace(/[\s\-–—,/|:]+$/,'').trim();
+          // Parenthesized staff initials and suffixes are not part of names.
+          if(staff)value=value.replace(/\s*[\[(][A-ZÅÄÖ0-9]{2,8}[\])]\s*$/,'').trim();
+          if(staff&&hadRole){
+            const parts=value.split(/\s+/);
+            // Common Wilma abbreviations may be uppercase or mixed case.
+            if(parts.length>=3&&/^[A-Za-zÅÄÖåäö]{2,5}$/.test(parts[parts.length-1])&&
+              (parts[parts.length-1]===parts[parts.length-1].toUpperCase()||
+               /^[A-ZÅÄÖ][a-zåäö]{1,4}$/.test(parts[parts.length-1])))
+              parts.pop();
+            value=parts.join(' ');
+          }
+          return value.trim();
+        };
+        const personNameFromInput=value=>stripDisplayMetadata(value,false);
+        const personNameFromLink=(link,kind)=>{
+          const copy=link.cloneNode(true);
+          copy.querySelectorAll('.badge,.label,.tag,.staff-tag,.teacher-abbreviation,small,abbr,[data-role="badge"],[aria-hidden="true"]').forEach(el=>el.remove());
+          return stripDisplayMetadata(copy.textContent||'',kind.type!=='student');
+        };
+        // A stray identifier may remain before a role label. Only trim it when
+        // the complete copied name already matches the preceding name tokens.
+        const comparableName=(candidate,query)=>{
+          const name=stripDisplayMetadata(candidate.name,candidate.type!=='student');
+          const wanted=tokens(query).split(' ').filter(Boolean);
+          const parts=name.split(/\s+/).filter(Boolean);
+          if(wanted.length>=2&&parts.length>wanted.length&&candidate.type!=='student'){
+            const prefix=parts.slice(0,wanted.length).join(' ');
+            const suffix=parts.slice(wanted.length);
+            if(tokens(prefix)===tokens(query)&&suffix.length<=2&&
+              suffix.every(x=>/^[A-Za-zÅÄÖåäö0-9]{2,6}$/.test(x)))
+              return prefix;
+          }
+          return name;
+        };
+
+    return {tokens,score,clean,personNameFromInput,personNameFromLink,comparableName};
+  })();
+  function wilmaMatchTokens(value){return wilmaRecipientMatcher.tokens(wilmaRecipientMatcher.personNameFromInput(wilmaRecipientMatcher.clean(value)))}
+  function wilmaMatchScore(a,b){const m=wilmaRecipientMatcher,q=m.personNameFromInput(m.clean(a));return m.score(q,m.comparableName({name:b,type:'student'},q))}
   function wilmaRankMatch(target,st){
     const tokens=wilmaMatchTokens(target).split(" ").filter(Boolean);
     let best={st,score:0,shared:0};
@@ -1795,6 +1839,7 @@
     controls.append("Source course: ",source,roundLabel);
     const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri-style matching, including aliases and reversed name order. Scores are similarity, not identity probabilities. Only unambiguous matches of at least 75% with a shared name token are prefilled. Matches of at least 90% are also checked. Weak matches and near ties (within 5 percentage points) are left blank. Choose manually from the ranked dropdown. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself.";
     body.append(controls,note);
+    const coverage=document.createElement("p");coverage.style.fontWeight="bold";const recommendation=btn("",()=>{});recommendation.hidden=true;body.append(coverage,recommendation);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
     table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Match</th><th>Weighted result</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
@@ -1830,6 +1875,12 @@
       rows=[];tbody.replaceChildren();
       const c=db.courses[source.value];if(!c){refresh();return}
       const students=Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
+      const strong=targets.filter(target=>{const ranked=students.map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length;
+      const courseFit=Object.values(db.courses).map(course=>({course,count:targets.filter(target=>{const ranked=Object.values(course.students||{}).map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length})).sort((a,b)=>b.count-a.count);
+      coverage.textContent="Wilma: "+targets.length+" students · Selected course: "+students.length+" students · "+strong+" strong matches.";
+      const other=courseFit.find(x=>x.course.id!==c.id&&x.count>strong);
+      recommendation.hidden=!other;recommendation.textContent=other?"Switch to "+other.course.name+" ("+other.count+" strong matches)":"";
+      recommendation.onclick=()=>{if(other){source.value=other.course.id;draw()}};
       for(const target of targets){
         const tr=document.createElement("tr"),cb=document.createElement("input");cb.type="checkbox";
         const pick=document.createElement("select");pick.className="aa-select";
