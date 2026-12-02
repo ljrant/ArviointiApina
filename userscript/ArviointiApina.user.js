@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.3.0
+// @version      0.4.0
 // @description  Local-first Abitti result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -26,7 +26,7 @@
   const AUTO=.93,SUGGEST=.80;
   const uid=(p="id")=>p+"_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,8);
   const now=()=>new Date().toISOString();
-  const num=v=>{const n=Number(String(v??"").trim().replace(/\s/g,"").replace(",","."));return Number.isFinite(n)?n:NaN};
+  const num=v=>{if(v==null||String(v).trim()==="")return NaN;const n=Number(String(v).trim().replace(/\s/g,"").replace(",","."));return Number.isFinite(n)?n:NaN};
   const norm=s=>String(s||"").toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu,"").replace(/[^a-z0-9\s-]/g," ").replace(/\s+/g," ").trim();
   const email=s=>String(s||"").trim().toLowerCase();
   const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -40,7 +40,7 @@
 
   function createCourse(name){
     const id=uid("course");
-    db.courses[id]={id,name:String(name||"New course").trim(),students:{},assessments:{},grading:{system:"finnish",missingPolicy:"redistribute",finnishBoundaries:{...FINNISH},ibBoundaries:{...IB}},createdAt:now(),updatedAt:now()};
+    db.courses[id]={id,name:String(name||"New course").trim(),students:{},assessments:{},grading:{system:"finnish",calculationMethod:"points",missingPolicy:"redistribute",finnishBoundaries:{...FINNISH},ibBoundaries:{...IB}},createdAt:now(),updatedAt:now()};
     db.settings.activeCourseId=id;save();return db.courses[id];
   }
 
@@ -151,7 +151,7 @@
       if(m){if(!m.confirm||confirmMatch(incoming,m)){s=m.student;matched++}}
       if(!s){s=createStudent(c,incoming);created++}
       attachIdentity(s,incoming);
-      a.results[s.id]={points:incoming.points,answerPaperId:incoming.answerPaperId||null,sourceName:incoming.name||"",sourceEmail:incoming.email||"",sourceAbittiUuid:incoming.uuid||"",importedAt:now()};
+      a.results[s.id]={...(a.results[s.id]||{}),points:Number.isFinite(incoming.points)?incoming.points:null,answerPaperId:incoming.answerPaperId||null,sourceName:incoming.name||"",sourceEmail:incoming.email||"",sourceAbittiUuid:incoming.uuid||"",importedAt:now()};
     }
     c.updatedAt=now();save();render();alert("Import complete.\nMatched: "+matched+"\nNew students: "+created);
   }
@@ -161,31 +161,112 @@
     return Math.max(0,num(a.defaultWeight)||0);
   }
 
-  function gradeFor(c,pct){
-    const map=c.grading.system==="ib"?c.grading.ibBoundaries:c.grading.finnishBoundaries;
+  function gradeFor(c,pct,grading=c.grading){
+    if(!Number.isFinite(pct))return "";
+    const map=grading.system==="ib"?grading.ibBoundaries:grading.finnishBoundaries;
     return Object.entries(map||{}).map(([g,t])=>[g,num(t)]).filter(([,t])=>Number.isFinite(t)).sort((a,b)=>b[1]-a[1]).find(([,t])=>pct>=t)?.[0]||"";
   }
 
+  function gradeNumber(v){
+    const m=String(v??"").trim().match(/^(\d+)(½|\+|-|[.,]5)?$/);
+    if(!m)return NaN;
+    return Number(m[1])+({"½":.5,"+":.25,"-":-.25,".5":.5,",5":.5}[m[2]]||0);
+  }
+  function validGrade(v,system){
+    const n=gradeNumber(v);
+    return system==="ib"?Number.isInteger(n)&&n>=1&&n<=7:Number.isFinite(n)&&n>=4&&n<=10;
+  }
+  function examGrade(c,a,s){
+    const r=a.results?.[s.id],g=a.grading||c.grading;
+    if(r?.manualGrade&&validGrade(r.manualGrade,g.system))return r.manualGrade;
+    const p=num(r?.points),m=num(a.maxPoints);
+    return m>0&&Number.isFinite(p)?gradeFor(c,p/m*100,g):"";
+  }
   function calc(c,s){
-    let total=0,used=0;
+    let total=0,used=0,missing=false;
+    const grades=c.grading.calculationMethod==="grades";
     for(const a of Object.values(c.assessments)){
-      const max=num(a.maxPoints),p=num(a.results?.[s.id]?.points),w=weightFor(s,a),has=Number.isFinite(p)&&Number.isFinite(max)&&max>0;
-      if(has){total+=(p/max*100)*w;used+=w}else if(c.grading.missingPolicy==="zero")used+=w;
+      const w=weightFor(s,a);if(!w)continue;
+      const max=num(a.maxPoints),p=num(a.results?.[s.id]?.points);
+      const g=a.grading||c.grading;
+      const v=grades?(g.system===c.grading.system?gradeNumber(examGrade(c,a,s)):NaN):(max>0&&Number.isFinite(p)?p/max*100:NaN);
+      if(Number.isFinite(v)){total+=v*w;used+=w}
+      else{missing=true;if(c.grading.missingPolicy==="zero"){used+=w;total+=(grades?(c.grading.system==="ib"?1:4):0)*w}}
     }
-    const pct=used>0?total/used:null;
-    return{pct,grade:pct==null?"":gradeFor(c,pct)};
+    const value=used>0&&!(missing&&c.grading.missingPolicy==="incomplete")?total/used:null;
+    const calculated=value==null?"":grades?String(Math.round(value)):gradeFor(c,value);
+    return {pct:grades?null:value,average:grades?value:null,calculated,grade:s.manualCourseGrade&&validGrade(s.manualCourseGrade,c.grading.system)?s.manualCourseGrade:calculated};
+  }
+  function editExamGrade(c,s,a){
+    const r=a.results[s.id]||{},g=a.grading||c.grading;
+    const v=prompt(s.canonicalName+" / "+a.name+"\nManual exam grade (blank = automatic):",r.manualGrade||"");
+    if(v===null)return;
+    if(v.trim()&&!validGrade(v,g.system))return alert("Invalid grade.");
+    if(v.trim())a.results[s.id]={...r,manualGrade:v.trim()};else delete r.manualGrade;
+    save();render();
+  }
+  function editCourseGrade(c,s){
+    const v=prompt(s.canonicalName+"\nManual course grade (blank = automatic):",s.manualCourseGrade||"");
+    if(v===null)return;
+    if(v.trim()&&!validGrade(v,c.grading.system))return alert("Invalid grade.");
+    if(v.trim())s.manualCourseGrade=v.trim();else delete s.manualCourseGrade;
+    save();render();
+  }
+  function editExamSettings(c,a){
+    const g=a.grading||c.grading;
+    const system=prompt("Exam grading system: finnish or ib",g.system);
+    if(system===null)return;
+    if(!["finnish","ib"].includes(system))return alert("Invalid system.");
+    const key=system==="ib"?"ibBoundaries":"finnishBoundaries";
+    const raw=prompt("Exam percentage boundaries (JSON). Blank = follow course settings.",JSON.stringify(g[key]||c.grading[key]));
+    if(raw===null)return;
+    if(!raw.trim()){delete a.grading;save();return render()}
+    try{const map=JSON.parse(raw);validateBoundaries(map,system);a.grading={system,[key]:map};save();render()}catch(e){alert(e.message)}
+  }
+  function validateBoundaries(map,system){
+    if(!map||Array.isArray(map)||typeof map!=="object"||!Object.keys(map).length)throw Error("Enter grade boundaries.");
+    const entries=Object.entries(map).map(([g,v])=>[gradeNumber(g),num(v),g]).sort((a,b)=>a[0]-b[0]);
+    if(entries.some(([g,v,label],i)=>!validGrade(label,system)||!(v>=0&&v<=100)||(i>0&&(g<=entries[i-1][0]||v<=entries[i-1][1])))||entries[0][1]!==0)throw Error("Boundaries must increase with grades and start at 0%.");
+  }
+  function fillAbitti(){
+    db=load();
+    const exam=detectExam();if(!exam?.students.length)return alert("No exam detected.");
+    let matches=Object.values(db.courses).flatMap(c=>Object.values(c.assessments).filter(a=>a.source?.reviewPath===exam.reviewPath).map(a=>({c,a})));
+    if(!matches.length){
+      const candidates=Object.values(db.courses).flatMap(c=>Object.values(c.assessments).filter(a=>!a.source?.reviewPath&&norm(a.name)===norm(exam.name)).map(a=>({c,a})));
+      if(candidates.length!==1)return alert("No uniquely linked assessment. Import the exam first.");
+      if(!confirm("Link this Abitti exam to "+candidates[0].c.name+" / "+candidates[0].a.name+"?"))return;
+      matches=candidates;
+    }
+    if(matches.length!==1)return alert("Multiple linked assessments. Resolve duplicate exam links first.");
+    const {c,a}=matches[0],rows=[...document.querySelectorAll("#scoreTable tbody tr.student")],plan=[];
+    let skipped=0,unmatched=0;
+    for(const row of rows){
+      const input=row.querySelector(".gradingText");if(!input){unmatched++;continue}
+      const paper=input.getAttribute("data-answer-paper-id"),n=norm(studentNameFromRow(row)),e=email(row.querySelector(".email")?.textContent);
+      const candidates=Object.values(c.students).filter(s=>{const r=a.results?.[s.id];return r&&((paper&&r.answerPaperId===paper)||(e&&(s.emails||[]).map(email).includes(e))||(n&&names(s).some(x=>norm(x)===n)))});
+      if(candidates.length!==1){unmatched++;continue}
+      const grade=examGrade(c,a,candidates[0]);if(!grade){unmatched++;continue}
+      if(input.value.trim()&&input.value.trim()!==grade){skipped++;continue}
+      if(input.value.trim()===grade)continue;
+      plan.push({input,grade,name:candidates[0].canonicalName});
+    }
+    if(!plan.length)return alert("No empty grade fields to fill. Existing conflicts: "+skipped+"; unmatched/missing: "+unmatched);
+    if(!confirm(c.name+" / "+a.name+"\nFill "+plan.length+" exam grades? Existing conflicts preserved: "+skipped+"; unmatched/missing: "+unmatched+"\n\n"+plan.map(x=>x.name+": "+x.grade).join("\n")))return;
+    if(!a.source?.reviewPath){a.source={...a.source,type:"abitti",reviewPath:exam.reviewPath};save()}
+    for(const {input,grade} of plan){if(!input.isConnected||input.value.trim())continue;input.value=grade;input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new Event("change",{bubbles:true}))}
   }
 
   function csvEscape(v,sep=";"){const s=String(v??"");return s.includes(sep)||/["\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
   function download(name,text,type){const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
   function exportCSV(c){
     const as=Object.values(c.assessments),head=["Student","Email"];
-    for(const a of as)head.push(a.name+" Points",a.name+" Max",a.name+" Weight");
-    head.push("Weighted %","Final Grade");const lines=[head.map(csvEscape).join(";")];
+    for(const a of as)head.push(a.name+" Points",a.name+" Max",a.name+" Weight",a.name+" Grade");
+    head.push("Weighted %","Weighted grade","Calculated course grade","Final course grade");const lines=[head.map(csvEscape).join(";")];
     for(const s of Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){
       const r=[s.canonicalName,s.emails?.[0]||""],x=calc(c,s);
-      for(const a of as)r.push(a.results?.[s.id]?.points??"",a.maxPoints,weightFor(s,a));
-      r.push(x.pct==null?"":x.pct.toFixed(2),x.grade);lines.push(r.map(csvEscape).join(";"));
+      for(const a of as)r.push(a.results?.[s.id]?.points??"",a.maxPoints,weightFor(s,a),examGrade(c,a,s));
+      r.push(x.pct==null?"":x.pct.toFixed(2),x.average==null?"":x.average.toFixed(2),x.calculated,x.grade);lines.push(r.map(csvEscape).join(";"));
     }
     download(c.name.replace(/[^\w-]+/g,"_")+"_gradebook.csv","\uFEFF"+lines.join("\r\n"),"text/csv;charset=utf-8");
   }
@@ -224,7 +305,7 @@
     const h=document.createElement("div");h.className="aa-head";const title=document.createElement("div");title.className="aa-title";title.textContent="ArviointiApina";h.appendChild(title);
     const s=document.createElement("select");s.className="aa-select";for(const c of Object.values(db.courses).sort((a,b)=>a.name.localeCompare(b.name,"fi"))){const o=document.createElement("option");o.value=c.id;o.textContent=c.name;o.selected=c.id===db.settings.activeCourseId;s.appendChild(o)}s.onchange=()=>{db.settings.activeCourseId=s.value;save();render()};h.appendChild(s);
     h.appendChild(btn("+ Course",()=>{const n=prompt("Course/class name:");if(n?.trim()){createCourse(n);render()}}));
-    if(IS_ABITTI)h.appendChild(btn("Import Abitti",importDialog,"primary"));
+    if(IS_ABITTI){h.appendChild(btn("Import Abitti",importDialog,"primary"));h.appendChild(btn("Fill exam grades",fillAbitti,"primary"));}
     h.appendChild(btn(compact?"Full":"Compact",()=>{compact=!compact;render()}));h.appendChild(btn("×",()=>{open=false;render()}));p.appendChild(h);
   }
 
@@ -239,21 +320,21 @@
     const bar=document.createElement("div");bar.className="aa-toolbar";const info=document.createElement("span");info.className="aa-muted aa-small";info.textContent=Object.keys(c.students).length+" students · "+Object.keys(c.assessments).length+" assessments";bar.appendChild(info);if(IS_ABITTI)bar.appendChild(btn("Import current exam",importDialog,"primary"));bar.appendChild(btn("Export CSV",()=>exportCSV(c)));parent.appendChild(bar);
     const ss=Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi")),as=Object.values(c.assessments);if(!ss.length){const e=document.createElement("div");e.className="aa-empty";e.textContent="No students yet.";return parent.appendChild(e)}
     const wrap=document.createElement("div");wrap.className="aa-table-wrap";const table=document.createElement("table");table.className="aa-table";const thead=document.createElement("thead"),hr=document.createElement("tr");hr.innerHTML='<th class="student">Student</th>';
-    for(const a of as){const th=document.createElement("th");th.innerHTML=esc(a.name)+'<div class="aa-muted aa-small">'+a.defaultWeight+'% · max '+a.maxPoints+"</div>";hr.appendChild(th)}hr.insertAdjacentHTML("beforeend","<th>Weighted</th><th>Grade</th><th></th>");thead.appendChild(hr);table.appendChild(thead);const body=document.createElement("tbody");
+    for(const a of as){const th=document.createElement("th");th.innerHTML=esc(a.name)+'<div class="aa-muted aa-small">'+a.defaultWeight+'% · max '+a.maxPoints+"</div>";hr.appendChild(th);const gh=document.createElement("th");gh.textContent=a.name+" grade";hr.appendChild(gh)}hr.insertAdjacentHTML("beforeend","<th>Weighted result</th><th>Calculated course grade</th><th>Final course grade</th><th></th>");thead.appendChild(hr);table.appendChild(thead);const body=document.createElement("tbody");
     for(const s of ss){const x=calc(c,s),tr=document.createElement("tr"),name=document.createElement("td");name.className="student";name.textContent=s.canonicalName;tr.appendChild(name);
-      for(const a of as){const td=document.createElement("td"),r=a.results?.[s.id],sp=document.createElement("span");sp.className="aa-score";sp.textContent=r?fmt(num(r.points),2)+"/"+fmt(num(a.maxPoints),2):"—";sp.onclick=()=>editResult(c,s,a);td.appendChild(sp);if(Object.prototype.hasOwnProperty.call(s.weightingOverrides||{},a.id)){const b=document.createElement("span");b.className="aa-muted aa-small";b.textContent="  "+weightFor(s,a)+"%";td.appendChild(b)}tr.appendChild(td)}
-      const pct=document.createElement("td");pct.textContent=x.pct==null?"—":fmt(x.pct,1)+"%";tr.appendChild(pct);const gt=document.createElement("td");gt.appendChild(btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));tr.appendChild(gt);const act=document.createElement("td");act.appendChild(btn("Weights",()=>editWeights(c,s)));tr.appendChild(act);body.appendChild(tr)}
+      for(const a of as){const td=document.createElement("td"),r=a.results?.[s.id],sp=document.createElement("span");sp.className="aa-score";sp.textContent=r?fmt(num(r.points),2)+"/"+fmt(num(a.maxPoints),2):"—";sp.onclick=()=>editResult(c,s,a);td.appendChild(sp);if(Object.prototype.hasOwnProperty.call(s.weightingOverrides||{},a.id)){const b=document.createElement("span");b.className="aa-muted aa-small";b.textContent="  "+weightFor(s,a)+"%";td.appendChild(b)}tr.appendChild(td);const ag=document.createElement("td");ag.appendChild(btn(examGrade(c,a,s)||"—",()=>editExamGrade(c,s,a)));tr.appendChild(ag)}
+      const pct=document.createElement("td");pct.textContent=x.average!=null?fmt(x.average,2):x.pct==null?"—":fmt(x.pct,1)+"%";tr.appendChild(pct);const cg=document.createElement("td");cg.textContent=x.calculated||"—";tr.appendChild(cg);const gt=document.createElement("td");gt.appendChild(btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));gt.appendChild(btn("Edit",()=>editCourseGrade(c,s)));tr.appendChild(gt);const act=document.createElement("td");act.appendChild(btn("Weights",()=>editWeights(c,s)));tr.appendChild(act);body.appendChild(tr)}
     table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);
   }
 
-  function editResult(c,s,a){const current=a.results?.[s.id]?.points??"",v=prompt(s.canonicalName+"\n"+a.name+"\n\nPoints (blank removes result):",current);if(v===null)return;if(!v.trim())delete a.results[s.id];else{const p=num(v);if(!Number.isFinite(p))return alert("Invalid score.");a.results[s.id]={...(a.results[s.id]||{}),points:p,editedAt:now()}}save();render()}
+  function editResult(c,s,a){const current=a.results?.[s.id]?.points??"",v=prompt(s.canonicalName+"\n"+a.name+"\n\nPoints (blank removes result):",current);if(v===null)return;if(!v.trim()){if(a.results[s.id])delete a.results[s.id].points;}else{const p=num(v);if(!Number.isFinite(p))return alert("Invalid score.");a.results[s.id]={...(a.results[s.id]||{}),points:p,editedAt:now()}}save();render()}
   function editWeights(c,s){const as=Object.values(c.assessments),lines=as.map((a,i)=>(i+1)+". "+a.name+": "+weightFor(s,a)+"%"+(Object.prototype.hasOwnProperty.call(s.weightingOverrides||{},a.id)?" [override]":"")),choice=prompt(s.canonicalName+"\n\nSelect assessment number.\nType RESET to clear all overrides.\n\n"+lines.join("\n"));if(choice===null)return;if(choice.trim().toUpperCase()==="RESET"){s.weightingOverrides={};save();return render()}const i=Number(choice)-1;if(!Number.isInteger(i)||i<0||i>=as.length)return alert("Invalid assessment.");const a=as[i],old=Object.prototype.hasOwnProperty.call(s.weightingOverrides||{},a.id)?s.weightingOverrides[a.id]:"",v=prompt("Individual weight for "+a.name+".\n0 = exclude. Blank = course default.",old);if(v===null)return;s.weightingOverrides||={};if(!v.trim())delete s.weightingOverrides[a.id];else{const w=num(v);if(!(w>=0))return alert("Invalid weight.");s.weightingOverrides[a.id]=w}save();render()}
 
   function assessments(parent,c){
     const bar=document.createElement("div");bar.className="aa-toolbar";bar.appendChild(btn("+ Manual assessment",()=>{const n=prompt("Assessment name:");if(!n?.trim())return;const m=num(prompt("Maximum points:","100")),w=num(prompt("Weight %:","0"));if(!(m>0)||!(w>=0))return alert("Invalid maximum or weight.");const id=uid("assessment");c.assessments[id]={id,name:n.trim(),maxPoints:m,defaultWeight:w,type:"manual",source:{type:"manual"},results:{},createdAt:now()};save();render()}));if(IS_ABITTI)bar.appendChild(btn("Import current Abitti exam",importDialog,"primary"));parent.appendChild(bar);
     const table=document.createElement("table");table.className="aa-table";table.innerHTML="<thead><tr><th>Assessment</th><th>Max</th><th>Weight %</th><th>Results</th><th></th></tr></thead>";const body=document.createElement("tbody");let total=0;
     for(const a of Object.values(c.assessments)){total+=num(a.defaultWeight)||0;const tr=document.createElement("tr"),n=document.createElement("input"),m=document.createElement("input"),w=document.createElement("input");n.className=m.className=w.className="aa-input";n.value=a.name;m.value=a.maxPoints;w.value=a.defaultWeight;m.style.width=w.style.width="70px";n.onchange=()=>{a.name=n.value.trim()||a.name;save();render()};m.onchange=()=>{const x=num(m.value);if(x>0){a.maxPoints=x;save()}render()};w.onchange=()=>{const x=num(w.value);if(x>=0){a.defaultWeight=x;save()}render()};
-      const td1=document.createElement("td"),td2=document.createElement("td"),td3=document.createElement("td"),td4=document.createElement("td"),td5=document.createElement("td");td1.appendChild(n);td2.appendChild(m);td3.appendChild(w);td4.textContent=Object.keys(a.results||{}).length;td5.appendChild(btn("Delete",()=>{if(confirm('Delete "'+a.name+'" and its results?')){delete c.assessments[a.id];for(const s of Object.values(c.students))delete s.weightingOverrides?.[a.id];save();render()}},"danger"));tr.append(td1,td2,td3,td4,td5);body.appendChild(tr)}
+      const td1=document.createElement("td"),td2=document.createElement("td"),td3=document.createElement("td"),td4=document.createElement("td"),td5=document.createElement("td");td1.appendChild(n);td2.appendChild(m);td3.appendChild(w);td4.textContent=Object.keys(a.results||{}).length;td5.appendChild(btn("Grade settings",()=>editExamSettings(c,a)));td5.appendChild(btn("Delete",()=>{if(confirm('Delete "'+a.name+'" and its results?')){delete c.assessments[a.id];for(const s of Object.values(c.students))delete s.weightingOverrides?.[a.id];save();render()}},"danger"));tr.append(td1,td2,td3,td4,td5);body.appendChild(tr)}
     const tr=document.createElement("tr");tr.innerHTML="<td><strong>Total</strong></td><td></td><td><strong>"+fmt(total,1)+"%</strong></td><td colspan='2'>"+(Math.abs(total-100)<.001?"OK":"Weights are normalized when calculating.")+"</td>";body.appendChild(tr);table.appendChild(body);parent.appendChild(table);
   }
 
@@ -270,13 +351,13 @@
   }
 
   function settings(parent,c){
-    const a=document.createElement("div");a.className="aa-card";a.innerHTML="<h3>Grade calculation</h3>";const sys=document.createElement("select");sys.className="aa-select";sys.innerHTML='<option value="finnish">Finnish 4–10</option><option value="ib">IB 1–7</option>';sys.value=c.grading.system;sys.onchange=()=>{c.grading.system=sys.value;save();render()};const miss=document.createElement("select");miss.className="aa-select";miss.innerHTML='<option value="redistribute">Redistribute missing weight</option><option value="zero">Missing counts as zero</option>';miss.value=c.grading.missingPolicy;miss.onchange=()=>{c.grading.missingPolicy=miss.value;save();render()};a.append("Grading system: ",sys,document.createElement("br"),document.createElement("br"),"Missing result: ",miss);parent.appendChild(a);
-    const b=document.createElement("div");b.className="aa-card";b.innerHTML="<h3>Grade boundaries</h3>";const area=document.createElement("textarea");area.className="aa-area";area.value=JSON.stringify(c.grading.system==="ib"?c.grading.ibBoundaries:c.grading.finnishBoundaries,null,2);b.appendChild(area);b.appendChild(btn("Save boundaries",()=>{try{const x=JSON.parse(area.value);for(const v of Object.values(x))if(!Number.isFinite(num(v)))throw new Error("Every threshold must be numeric.");if(c.grading.system==="ib")c.grading.ibBoundaries=x;else c.grading.finnishBoundaries=x;save();render()}catch(e){alert(e.message)}},"primary"));parent.appendChild(b);
+    const a=document.createElement("div");a.className="aa-card";a.innerHTML="<h3>Grade calculation</h3>";const sys=document.createElement("select");sys.className="aa-select";sys.innerHTML='<option value="finnish">Finnish 4–10</option><option value="ib">IB 1–7</option>';sys.value=c.grading.system;sys.onchange=()=>{c.grading.system=sys.value;save();render()};const miss=document.createElement("select");miss.className="aa-select";miss.innerHTML='<option value="redistribute">Redistribute missing weight</option><option value="zero">Missing counts as zero / lowest grade</option><option value="incomplete">Mark course incomplete</option>';miss.value=c.grading.missingPolicy;miss.onchange=()=>{c.grading.missingPolicy=miss.value;save();render()};a.append("Grading system: ",sys,document.createElement("br"),document.createElement("br"),"Missing result: ",miss);const method=document.createElement("select");method.className="aa-select";method.innerHTML='<option value="points">Weighted points (%)</option><option value="grades">Weighted exam grades</option>';method.value=c.grading.calculationMethod||"points";method.onchange=()=>{c.grading.calculationMethod=method.value;save();render()};a.append(document.createElement("br"),document.createElement("br"),"Course grade calculation: ",method);parent.appendChild(a);
+    const b=document.createElement("div");b.className="aa-card";b.innerHTML="<h3>Grade boundaries</h3>";const area=document.createElement("textarea");area.className="aa-area";area.value=JSON.stringify(c.grading.system==="ib"?c.grading.ibBoundaries:c.grading.finnishBoundaries,null,2);b.appendChild(area);b.appendChild(btn("Save boundaries",()=>{try{const x=JSON.parse(area.value);validateBoundaries(x,c.grading.system);if(c.grading.system==="ib")c.grading.ibBoundaries=x;else c.grading.finnishBoundaries=x;save();render()}catch(e){alert(e.message)}},"primary"));parent.appendChild(b);
   }
 
   function compactView(p){
     const content=document.createElement("div");content.className="aa-content";p.appendChild(content);const c=course();if(!c)return noCourse(content);const q=document.createElement("input");q.className="aa-input";q.placeholder="Search student...";q.style.width="100%";q.style.marginBottom="7px";content.appendChild(q);const list=document.createElement("div");content.appendChild(list);
-    function draw(){list.innerHTML="";const needle=norm(q.value);for(const s of Object.values(c.students).filter(s=>!needle||names(s).some(n=>norm(n).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){const x=calc(c,s),r=document.createElement("div");r.className="aa-mini";const n=document.createElement("div");n.className="aa-mini-name";n.textContent=s.canonicalName;const p=document.createElement("div");p.className="aa-muted aa-small";p.textContent=x.pct==null?"":fmt(x.pct,1)+"%";r.append(n,p,btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));list.appendChild(r)}}q.oninput=draw;draw();
+    function draw(){list.innerHTML="";const needle=norm(q.value);for(const s of Object.values(c.students).filter(s=>!needle||names(s).some(n=>norm(n).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){const x=calc(c,s),r=document.createElement("div");r.className="aa-mini";const n=document.createElement("div");n.className="aa-mini-name";n.textContent=s.canonicalName;const p=document.createElement("div");p.className="aa-muted aa-small";p.textContent=x.average!=null?fmt(x.average,2):x.pct==null?"":fmt(x.pct,1)+"%";r.append(n,p,btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));list.appendChild(r)}}q.oninput=draw;draw();
   }
 
   function importDialog(){
