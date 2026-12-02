@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.4
+// @version      0.19.0-beta.5
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.4";
+  const APP_VERSION="0.19.0-beta.5";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1102,7 +1102,15 @@
       const remaining=approved.length-saved-skipped-failed;
       apply.textContent="Finished: "+saved+" / "+approved.length;
       note.textContent=saved+" successful HTTP responses; "+failed+" failed or unconfirmed; "+skipped+" skipped; "+remaining+" not attempted."+(stopped?" Transfer stopped.":"")+" Reload OmaAbitti to verify saved grades before retrying.";
-      for(const button of foot.querySelectorAll("button"))if(button!==apply){button.disabled=false;button.textContent="Close"}
+      const summary=note.textContent;
+      overlay.remove();
+      const report=document.createElement("div");
+      report.style.cssText="position:fixed;bottom:65px;right:15px;z-index:2147483647;background:white;color:#172026;border:1px solid #bbc8c2;border-radius:8px;padding:12px;max-width:440px;box-shadow:0 4px 20px #0003";
+      const message=document.createElement("p");message.textContent=summary;report.appendChild(message);
+      const errors=rows.filter(x=>/^(HTTP [45]|Unconfirmed|Unexpected|Skipped)/.test(x.status.textContent));
+      if(errors.length){const details=document.createElement("details");const title=document.createElement("summary");title.textContent="Failed / skipped details";details.appendChild(title);for(const x of errors){const line=document.createElement("div");line.textContent=(x.st?.canonicalName||"Student")+": "+x.status.textContent;details.appendChild(line)}report.appendChild(details)}
+      report.append(btn("Reload and verify",()=>location.reload(),"primary"),btn("Close",()=>report.remove()));
+      document.body.appendChild(report);
     };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);draw();
   }
