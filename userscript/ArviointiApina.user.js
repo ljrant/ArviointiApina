@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.3
+// @version      0.19.0-beta.4
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.3";
+  const APP_VERSION="0.19.0-beta.4";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1037,7 +1037,7 @@
     const body=document.createElement("div");body.className="aa-modal-body";const source=document.createElement("select");source.className="aa-select";
     placements.forEach((p,i)=>{const o=document.createElement("option");o.value=String(i);o.textContent=p.course.name+" / "+p.assessment.name+(p.part?" / "+p.part.name:"");source.appendChild(o)});
     body.append("Source exam: ",source);
-    const note=document.createElement("p");note.textContent="Only individual exam or exam-part grades are used. Existing differing grades are unchecked by default. Review and save in OmaAbitti.";body.appendChild(note);
+    const note=document.createElement("p");note.textContent="Only individual exam or exam-part grades are used. Existing differing grades are unchecked by default. Selected grades are saved directly to OmaAbitti. Reload the page afterwards to verify.";body.appendChild(note);
     const table=document.createElement("table");table.className="aa-table";table.innerHTML="<thead><tr><th>Select</th><th>OmaAbitti student</th><th>Gradebook student</th><th>Existing</th><th>Exam grade</th><th>Status</th></tr></thead>";const tbody=document.createElement("tbody");table.appendChild(tbody);body.appendChild(table);
     const foot=document.createElement("div");foot.className="aa-modal-foot";const apply=btn("Fill selected grades",()=>{},"primary");foot.append(btn("Cancel",()=>overlay.remove()),apply);
     let rows=[];
@@ -1048,51 +1048,61 @@
         const field=row.querySelector(".gradingText"),name=studentNameFromRow(row),paper=field?.getAttribute("data-answer-paper-id"),e=email(row.querySelector(".email")?.textContent);
         const matches=students.filter(st=>{const r=a.results?.[st.id];return (paper&&r?.answerPaperId===paper)||(e&&(st.emails||[]).map(email).includes(e))||(name&&names(st).some(n=>wilmaNameKey(n)===wilmaNameKey(name)))});
         const st=matches.length===1?matches[0]:null,g=st?assessmentGrade(c,a,st.id,p.part?p.assessment:null):"",old=String(field?.value??"").trim();
-        const cb=document.createElement("input");cb.type="checkbox";cb.disabled=!field||field.disabled||field.readOnly||!g||old===g;cb.checked=!cb.disabled&&!old;
-        const tr=tbody.insertRow();tr.insertCell().appendChild(cb);for(const v of [name,st?.canonicalName||"—",old||"—",g||"—",!st?"Unmatched / ambiguous":!g?"No exam grade":old===g?"Already identical":old?"Confirm replacement":"Ready"]){tr.insertCell().textContent=v}
-        rows.push({field,st,g,old,cb});
+        const cb=document.createElement("input");cb.type="checkbox";cb.disabled=!field||field.disabled||field.readOnly||!g||old===g||!/^\d+$/.test(paper||"");cb.checked=!cb.disabled&&!old;
+        const tr=tbody.insertRow();tr.insertCell().appendChild(cb);for(const v of [name,st?.canonicalName||"—",old||"—",g||"—",!st?"Unmatched / ambiguous":!g?"No exam grade":old===g?"Already identical":!/^\d+$/.test(paper||"")?"Missing answer paper ID":old?"Confirm replacement":"Ready"]){tr.insertCell().textContent=v}
+        rows.push({field,st,g,old,cb,paper,status:tr.lastElementChild});
       }
-      const counts=new Map();for(const x of rows)if(x.st)counts.set(x.st.id,(counts.get(x.st.id)||0)+1);
-      for(const x of rows)if(x.st&&counts.get(x.st.id)>1){x.cb.checked=false;x.cb.disabled=true}
+      const counts=new Map(),paperCounts=new Map();for(const x of rows){if(x.st)counts.set(x.st.id,(counts.get(x.st.id)||0)+1);if(x.paper)paperCounts.set(x.paper,(paperCounts.get(x.paper)||0)+1)}
+      for(const x of rows)if((x.st&&counts.get(x.st.id)>1)||(x.paper&&paperCounts.get(x.paper)>1)){x.cb.checked=false;x.cb.disabled=true;x.status.textContent="Duplicate match / answer paper ID"}
     }
     source.onchange=draw;
     apply.onclick=async()=>{
       const chosen=rows.filter(x=>x.cb.checked&&!x.cb.disabled);
       if(!chosen.length)return alert("Select grades first.");
-      if(!confirm("Fill "+chosen.length+" individual exam grades?"))return;
+      if(!confirm("Save "+chosen.length+" individual exam grades directly in OmaAbitti?"))return;
       const approved=chosen.filter(x=>!x.old||confirm(x.st.canonicalName+": replace "+x.old+" with "+x.g+"?"));
       if(!approved.length)return;
-      const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
       const reviewPath=location.pathname;
-      let n=0,skipped=0;
+      let saved=0,skipped=0,failed=0,stopped=false;
       apply.disabled=true;source.disabled=true;
       for(const button of foot.querySelectorAll("button"))button.disabled=true;
       for(const x of rows)x.cb.disabled=true;
-      try{
-        for(const x of approved){
-          if(location.pathname!==reviewPath)throw Error("Exam page changed.");
-          apply.textContent="Saving grade "+(n+skipped+1)+" / "+approved.length+"…";
-          const field=x.field;
-          if(!field.isConnected||field.disabled||field.readOnly||String(field.value??"").trim()!==x.old){skipped++;continue}
-          field.focus();
-          const setter=Object.getOwnPropertyDescriptor(field instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value")?.set;
-          if(setter)setter.call(field,x.g);else field.value=x.g;
-          field.dispatchEvent(new Event("input",{bubbles:true}));
-          await sleep(20);
-          field.dispatchEvent(new Event("change",{bubbles:true}));
-          field.blur();
-          // Let OmaAbitti's debounced autosave finish before changing another row.
-          await sleep(250);
-          if(String(field.value??"").trim()===x.g)n++;else skipped++;
-        }
-        apply.textContent="Finishing saves…";
-        await sleep(750);
-        overlay.remove();
-        alert(n+" grade fields updated; "+skipped+" skipped or changed. Reload the page to verify that OmaAbitti saved all grades.");
-      }catch(error){
-        alert("Grade transfer stopped: "+error.message+". "+n+" fields updated. Check OmaAbitti before retrying.");
-        overlay.remove();
+      for(let i=0;i<approved.length;i++){
+        const x=approved[i],field=x.field;
+        if(location.origin!=="https://oma.abitti.fi"||location.pathname!==reviewPath){stopped=true;break}
+        apply.textContent="Saving "+(i+1)+" / "+approved.length+"…";
+        if(!field.isConnected||field.disabled||field.readOnly||field.getAttribute("data-answer-paper-id")!==x.paper||!/^\d+$/.test(x.paper||"")||String(field.value??"").trim()!==x.old){skipped++;x.status.textContent="Skipped: field changed";continue}
+        x.status.textContent="Saving…";
+        const controller=new AbortController();
+        const timer=setTimeout(()=>controller.abort(),15000);
+        try{
+          const response=await fetch("/exam-api/grading/gradingTexts/"+encodeURIComponent(x.paper),{
+            method:"POST",
+            credentials:"include",
+            headers:{"Accept":"application/json, text/javascript, */*; q=0.01","Content-Type":"application/json; charset=UTF-8","X-Requested-With":"XMLHttpRequest"},
+            body:JSON.stringify({gradingText:String(x.g)}),
+            redirect:"error",
+            signal:controller.signal
+          });
+          if(!response.ok){
+            failed++;x.status.textContent="HTTP "+response.status;
+            if([401,403,429].includes(response.status)||response.status>=500){stopped=true;break}
+            continue;
+          }
+          if((response.headers.get("content-type")||"").includes("text/html")){
+            failed++;x.status.textContent="Unexpected HTML response";stopped=true;break;
+          }
+          // No input/change events: the POST has already performed the write.
+          if(field.isConnected&&field.getAttribute("data-answer-paper-id")===x.paper)field.value=x.g;
+          saved++;x.status.textContent="HTTP "+response.status+" OK";
+        }catch(error){
+          failed++;x.status.textContent="Unconfirmed: "+(error.name==="AbortError"?"timeout":"request failed");stopped=true;break;
+        }finally{clearTimeout(timer)}
       }
+      const remaining=approved.length-saved-skipped-failed;
+      apply.textContent="Finished: "+saved+" / "+approved.length;
+      note.textContent=saved+" successful HTTP responses; "+failed+" failed or unconfirmed; "+skipped+" skipped; "+remaining+" not attempted."+(stopped?" Transfer stopped.":"")+" Reload OmaAbitti to verify saved grades before retrying.";
+      for(const button of foot.querySelectorAll("button"))if(button!==apply){button.disabled=false;button.textContent="Close"}
     };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);draw();
   }
