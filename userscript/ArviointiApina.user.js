@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.13
+// @version      0.19.0-beta.14
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.13";
+  const APP_VERSION="0.19.0-beta.14";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1824,11 +1824,41 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
     return best;
   }
   function wilmaMatchScore(a,b){return wilmaNameComparison(a,b).score}
-  function wilmaAvailableGrades(field){
+  function wilmaMenuGrades(menu){
+    if(!menu)return [];
+    // Hidden li elements are real options on other pages of the native menu.
+    const options=[...menu.querySelectorAll("li:not(.scroll-up):not(.scroll-down):not(.disabled) > a")].filter(a=>a.getAttribute("aria-disabled")!=="true").map(a=>a.textContent.trim()).filter(v=>v&&v!=="«"&&v!=="»");
+    return [...new Set(options)].map(value=>({value,label:value}));
+  }
+  async function wilmaReadNativeGradeMenu(targets){
+    const target=targets.find(t=>!t.field.disabled&&!t.field.readOnly&&t.field.tagName==="INPUT");
+    if(!target)return [];
+    const field=target.field;
+    // Open only the primary grade field. Do not select any menu entry.
+    const visible=()=>[...document.querySelectorAll("ul.advtable-dropdown-menu.dropdown-menu")].filter(menu=>menu.getClientRects().length&&getComputedStyle(menu).visibility!=="hidden");
+    const previous=document.activeElement,old=field.value;
+    let options=[];
+    try{
+      field.focus();
+      if(!visible().length)field.click();
+      for(let i=0;i<12;i++){
+        const menus=visible();
+        if(menus.length===1){options=wilmaMenuGrades(menus[0]);if(options.length)break}
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+    }finally{
+      field.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true}));
+      field.blur();
+      if(previous?.isConnected&&previous!==field&&previous!==document.body)previous.focus();
+    }
+    if(field.value!==old)throw Error("Wilma grade field changed while reading options. Check the original field before exporting.");
+    return options;
+  }
+  function wilmaAvailableGrades(field,nativeOptions=[]){
     const list=field.list||(field.getAttribute("list")?document.getElementById(field.getAttribute("list")):null);
     const select=field.tagName==="SELECT"?field:null;
     const container=list||select;
-    if(!container)return [];
+    if(!container)return nativeOptions;
     return [...new Map([...container.querySelectorAll("option")].filter(o=>!o.disabled&&!o.closest("optgroup[disabled]")&&o.value.trim()).map(o=>[o.value.trim(),{value:o.value.trim(),label:o.label||o.textContent.trim()||o.value.trim()}])).values()];
   }
   function wilmaRankMatch(target,st){
@@ -1845,9 +1875,9 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
     return {best,nearTie,preselect,auto:preselect&&best.score>=.90};
   }
   function wilmaMatchColor(score){return score>=.90?"#176438":score>=.75?"#806000":score>=.50?"#9a4f15":"#a32121"}
-  function openWilmaExport(initialCourse){
-    let targets;
-    try{targets=wilmaTargets()}catch(e){alert(e.message);return}
+  async function openWilmaExport(initialCourse){
+    let targets,nativeOptions=[];
+    try{targets=wilmaTargets();if(targets.some(t=>!wilmaAvailableGrades(t.field).length))nativeOptions=await wilmaReadNativeGradeMenu(targets)}catch(e){alert(e.message);return}
     const overlay=document.createElement("div");overlay.className="aa-modal-overlay";
     const modal=document.createElement("div");modal.className="aa-modal aa-modal-wide";
     const head=document.createElement("div");head.className="aa-modal-head";head.textContent="Export grades to Wilma";
@@ -1882,9 +1912,10 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
       let count=0;
       for(const r of rows){
         const st=c?.students?.[r.pick.value],x=st?calc(c,st):null;
-        const suggested=x?.grade?wilmaGrade(x.grade,round.checked):"";
+        const allowed=wilmaAvailableGrades(r.target.field,nativeOptions);
+        const raw=String(x?.grade||"").trim();
+        const suggested=allowed.some(o=>o.value===raw)?raw:raw?wilmaGrade(raw,round.checked):"";
         const grade=r.override==null?suggested:r.override;
-        const allowed=wilmaAvailableGrades(r.target.field);
         const valid=!allowed.length||allowed.some(o=>o.value===grade);
         if(r.editor.tagName==="SELECT"){
           if(![...r.editor.options].some(o=>o.value===grade)&&grade){
@@ -1911,8 +1942,8 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
       rows=[];tbody.replaceChildren();
       const c=db.courses[source.value];if(!c){refresh();return}
       const students=Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
-      const known=targets.filter(t=>wilmaAvailableGrades(t.field).length).length;
-      optionsNote.textContent=known===targets.length?"Grade options loaded from Wilma's grading controls.":known+" / "+targets.length+" rows expose native grade options. Other rows allow manual text entry; Wilma's allowed values are not yet verified.";
+      const known=targets.filter(t=>wilmaAvailableGrades(t.field,nativeOptions).length).length;
+      optionsNote.textContent=known===targets.length?"Grade options loaded from Wilma’s grading controls"+(nativeOptions.length?" ("+nativeOptions.length+" native menu options).":"."):known+" / "+targets.length+" rows expose native grade options. Other rows allow manual text entry; Wilma's allowed values are not yet verified.";
       const strong=targets.filter(target=>{const ranked=students.map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length;
       const courseFit=Object.values(db.courses).map(course=>({course,count:targets.filter(target=>{const ranked=Object.values(course.students||{}).map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length})).sort((a,b)=>b.count-a.count);
       coverage.textContent="Wilma: "+targets.length+" students · Selected course: "+students.length+" students · "+strong+" strong matches.";
@@ -1930,7 +1961,7 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
         const td=value=>{const el=document.createElement("td");if(typeof value==="string")el.textContent=value;else el.appendChild(value);tr.appendChild(el);return el};
         td(cb);td(target.name);td(pick);
         const matchCell=td(""),pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
-        const allowed=wilmaAvailableGrades(target.field),editor=document.createElement(allowed.length?"select":"input");
+        const allowed=wilmaAvailableGrades(target.field,nativeOptions),editor=document.createElement(allowed.length?"select":"input");
         editor.className=allowed.length?"aa-select":"aa-input aa-result-input";
         editor.setAttribute("aria-label","Export grade for "+target.name);
         if(allowed.length){editor.appendChild(new Option("—",""));for(const o of allowed)editor.appendChild(new Option(o.label,o.value))}
@@ -1954,7 +1985,7 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
         if(current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma student list changed. Reopen export.");
         for(const r of chosen){
           if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly )throw Error("A grade field changed. Reopen export.");
-          const allowed=wilmaAvailableGrades(r.target.field);if(allowed.length&&!allowed.some(o=>o.value===r.grade))throw Error("Grade is no longer available in Wilma.");
+          const allowed=wilmaAvailableGrades(r.target.field,nativeOptions);if(allowed.length&&!allowed.some(o=>o.value===r.grade))throw Error("Grade is no longer available in Wilma.");
         }
         const approved=[];let skipped=0;
         for(const r of chosen){
