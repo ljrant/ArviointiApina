@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.9
+// @version      0.19.0-beta.10
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.9";
+  const APP_VERSION="0.19.0-beta.10";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1760,6 +1760,22 @@
     const xt=x.split(" "),yt=y.split(" "),shared=xt.filter(z=>yt.includes(z)).length/Math.max(xt.length,yt.length);
     return Math.max(0,Math.min(1,.65*(1-row[y.length]/Math.max(x.length,y.length))+.35*shared));
   }
+  function wilmaRankMatch(target,st){
+    const tokens=wilmaMatchTokens(target).split(" ").filter(Boolean);
+    let best={st,score:0,shared:0};
+    for(const name of names(st)){
+      const other=wilmaMatchTokens(name).split(" ").filter(Boolean);
+      const shared=[...new Set(tokens)].filter(t=>other.includes(t)).length;
+      const score=wilmaMatchScore(target,name);
+      if(score>best.score||(score===best.score&&shared>best.shared))best={st,score,shared};
+    }
+    return best;
+  }
+  function wilmaDefaultMatch(ranked){
+    const best=ranked[0],runner=ranked[1],nearTie=!!(best&&runner&&best.score-runner.score<=.05+1e-9);
+    const preselect=!!(best&&best.score>=.75&&best.shared>=1&&!nearTie);
+    return {best,nearTie,preselect,auto:preselect&&best.score>=.90};
+  }
   function wilmaMatchColor(score){return score>=.90?"#176438":score>=.75?"#806000":score>=.50?"#9a4f15":"#a32121"}
   function openWilmaExport(initialCourse){
     let targets;
@@ -1777,7 +1793,7 @@
     const round=document.createElement("input");round.type="checkbox";
     const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up (7½ → 8)");
     controls.append("Source course: ",source,roundLabel);
-    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri-style matching, including aliases and reversed name order. Scores are similarity, not identity probabilities. Unique matches of at least 90% are preselected; lower scores and near ties (within 5 percentage points) require manual selection. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself.";
+    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri-style matching, including aliases and reversed name order. Scores are similarity, not identity probabilities. Only unambiguous matches of at least 75% with a shared name token are prefilled. Matches of at least 90% are also checked. Weak matches and near ties (within 5 percentage points) are left blank. Choose manually from the ranked dropdown. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself.";
     body.append(controls,note);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
@@ -1788,7 +1804,7 @@
     const apply=btn("Fill Wilma grades",()=>{}, "primary");
     foot.append(btn("Cancel",close),apply);
     let rows=[];
-    const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.filter(r=>r.manuallyConfirmed||(!r.nearTie&&r.ranked[0]?.st.id===r.pick.value&&r.ranked[0]?.score>=.90)).map(r=>r.cb),"Select all high-confidence or individually confirmed students");
+    const syncAll=selectAllHeader(table.querySelector("th"),()=>rows.filter(r=>r.manuallyConfirmed||(!r.nearTie&&r.ranked[0]?.st.id===r.pick.value&&r.ranked[0]?.score>=.90&&r.ranked[0]?.shared>=1)).map(r=>r.cb),"Select all high-confidence or individually confirmed students");
     const refresh=()=>{
       const c=db.courses[source.value];
       const used=new Map();
@@ -1802,7 +1818,7 @@
         const old=r.target.field.value.trim();
         r.existing.textContent=old||"—";
         const match=r.ranked.find(o=>o.st.id===r.pick.value);const score=match?.score||0;
-        r.matchCell.textContent=st?Math.round(score*100)+"%"+(r.nearTie&&r.pick.value===r.ranked[0]?.st.id?" · near tie":""):"—";r.matchCell.style.color=st?wilmaMatchColor(score):"";r.matchCell.style.fontWeight="bold";
+        r.matchCell.textContent=st?Math.round(score*100)+"%"+(r.nearTie&&r.pick.value===r.ranked[0]?.st.id?" · near tie":""):r.ranked.length?Math.round(r.ranked[0].score*100)+"% best · "+(r.nearTie?"ambiguous":"no reliable match"):"No candidates";r.matchCell.style.color=st?wilmaMatchColor(score):"#a32121";r.matchCell.style.fontWeight="bold";
         const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old?"Confirm replacement":"Ready";
         r.status.textContent=reason;r.cb.disabled=reason!=="Ready"&&reason!=="Confirm replacement";
         if(r.cb.disabled)r.cb.checked=false;
@@ -1818,10 +1834,10 @@
         const tr=document.createElement("tr"),cb=document.createElement("input");cb.type="checkbox";
         const pick=document.createElement("select");pick.className="aa-select";
         const none=document.createElement("option");none.value="";none.textContent="— Select student —";pick.appendChild(none);
-        const ranked=students.map(st=>({st,score:Math.max(0,...names(st).map(n=>wilmaMatchScore(target.name,n)))})).sort((a,b)=>b.score-a.score||a.st.canonicalName.localeCompare(b.st.canonicalName,"fi"));
-        const best=ranked[0],runner=ranked[1],nearTie=!!(best&&runner&&best.score-runner.score<=.05+1e-9);
+        const ranked=students.map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score||a.st.canonicalName.localeCompare(b.st.canonicalName,"fi"));
+        const {best,nearTie,preselect,auto}=wilmaDefaultMatch(ranked);
         for(const {st,score} of ranked){const o=document.createElement("option");o.value=st.id;o.textContent=Math.round(score*100)+"% · "+st.canonicalName;pick.appendChild(o)}
-        if(best){pick.value=best.st.id;cb.checked=best.score>=.90&&!nearTie}
+        pick.value=preselect?best.st.id:"";cb.checked=auto;
         const td=value=>{const el=document.createElement("td");if(typeof value==="string")el.textContent=value;else el.appendChild(value);tr.appendChild(el);return el};
         td(cb);td(target.name);td(pick);
         const matchCell=td(""),pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
