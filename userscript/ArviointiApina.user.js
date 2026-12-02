@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.1
+// @version      0.19.0-beta.2
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.1";
+  const APP_VERSION="0.19.0-beta.2";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1055,7 +1055,45 @@
       const counts=new Map();for(const x of rows)if(x.st)counts.set(x.st.id,(counts.get(x.st.id)||0)+1);
       for(const x of rows)if(x.st&&counts.get(x.st.id)>1){x.cb.checked=false;x.cb.disabled=true}
     }
-    source.onchange=draw;apply.onclick=()=>{const chosen=rows.filter(x=>x.cb.checked&&!x.cb.disabled);if(!chosen.length)return alert("Select grades first.");if(!confirm("Fill "+chosen.length+" individual exam grades?"))return;let n=0;for(const x of chosen){if(!x.field.isConnected||x.field.disabled||x.field.readOnly||String(x.field.value??"").trim()!==x.old)continue;if(x.old&&!confirm(x.st.canonicalName+": replace "+x.old+" with "+x.g+"?"))continue;x.field.value=x.g;x.field.dispatchEvent(new Event("input",{bubbles:true}));x.field.dispatchEvent(new Event("change",{bubbles:true}));n++}overlay.remove();alert(n+" exam grades filled. Review and save in OmaAbitti.")};
+    source.onchange=draw;
+    apply.onclick=async()=>{
+      const chosen=rows.filter(x=>x.cb.checked&&!x.cb.disabled);
+      if(!chosen.length)return alert("Select grades first.");
+      if(!confirm("Fill "+chosen.length+" individual exam grades?"))return;
+      const approved=chosen.filter(x=>!x.old||confirm(x.st.canonicalName+": replace "+x.old+" with "+x.g+"?"));
+      if(!approved.length)return;
+      const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+      const reviewPath=location.pathname;
+      let n=0,skipped=0;
+      apply.disabled=true;source.disabled=true;
+      for(const button of foot.querySelectorAll("button"))button.disabled=true;
+      for(const x of rows)x.cb.disabled=true;
+      try{
+        for(const x of approved){
+          if(location.pathname!==reviewPath)throw Error("Exam page changed.");
+          apply.textContent="Saving grade "+(n+skipped+1)+" / "+approved.length+"…";
+          const field=x.field;
+          if(!field.isConnected||field.disabled||field.readOnly||String(field.value??"").trim()!==x.old){skipped++;continue}
+          field.focus();
+          const setter=Object.getOwnPropertyDescriptor(field instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype,"value")?.set;
+          if(setter)setter.call(field,x.g);else field.value=x.g;
+          field.dispatchEvent(new Event("input",{bubbles:true}));
+          await sleep(100);
+          field.dispatchEvent(new Event("change",{bubbles:true}));
+          field.blur();
+          // Let OmaAbitti's debounced autosave finish before changing another row.
+          await sleep(1500);
+          if(String(field.value??"").trim()===x.g)n++;else skipped++;
+        }
+        apply.textContent="Finishing saves…";
+        await sleep(2000);
+        overlay.remove();
+        alert(n+" grade fields updated; "+skipped+" skipped or changed. Reload the page to verify that OmaAbitti saved all grades.");
+      }catch(error){
+        alert("Grade transfer stopped: "+error.message+". "+n+" fields updated. Check OmaAbitti before retrying.");
+        overlay.remove();
+      }
+    };
     modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);draw();
   }
 
