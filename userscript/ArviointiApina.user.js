@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.5
+// @version      0.19.0-beta.6
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.5";
+  const APP_VERSION="0.19.0-beta.6";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1028,6 +1028,27 @@
     if(raw===null)return;
     try{if(raw.trim())a.gradeBoundaries=validateBoundaries(JSON.parse(raw));else delete a.gradeBoundaries;save();render()}catch(e){alert(e.message)}
   }
+  function syncReviewGradeButton(){
+    if(!IS_ABITTI)return;
+    const placements=placementsForReviewPath(location.pathname);
+    const existing=document.getElementById("aa-review-fill-grades");
+    if(!placements.length){existing?.remove();return}
+    const table=document.querySelector("#scoreTable");
+    const heading=document.querySelector("h1.exam-name")||document.querySelector(".exam-name");
+    const anchor=table||heading;
+    if(!anchor?.parentElement)return;
+    const label="Fill exam grades";
+    const title="ArviointiApina · "+placements.map(p=>p.course.name+" / "+p.assessment.name+(p.part?" / "+p.part.name:"")).join("; ");
+    if(existing){existing.title=title;return}
+    const bar=document.createElement("div");bar.id="aa-review-fill-grades";
+    bar.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;padding:8px 10px;background:#f5f8f6;border:1px solid #aebbb5;border-radius:7px;color:#24362f";
+    bar.title=title;
+    const brand=document.createElement("strong");brand.textContent="ArviointiApina";
+    const action=btn(label,()=>{if(!document.querySelector("#scoreTable tbody tr.student"))return alert("Exam results are still loading.");fillAbittiExamGrades()},"primary");
+    const info=document.createElement("span");info.className="aa-muted aa-small";info.textContent="Exam in gradebook";
+    bar.append(brand,action,info);
+    if(table)table.parentElement.insertBefore(bar,table);else heading.insertAdjacentElement("afterend",bar);
+  }
   function fillAbittiExamGrades(){
     const detected=detectExam();if(!detected?.students.length)return alert("No exam results detected.");
     const placements=placementsForReviewPath(detected.reviewPath);
@@ -1367,6 +1388,7 @@
   function ensureCourse(){if(db.settings.activeCourseId&&db.courses[db.settings.activeCourseId])return;db.settings.activeCourseId=Object.keys(db.courses)[0]||null;save()}
 
   function render(){
+    syncReviewGradeButton();
     ensureRoot();ensureCourse();
     const launcher=root.querySelector("#aa-launch");
     if(launcher){
@@ -1428,7 +1450,7 @@
     }
 
     const actions=document.createElement("div");actions.className="aa-head-actions";
-    if(IS_ABITTI){actions.appendChild(btn("Import OmaAbitti",importDialog,"primary"));actions.appendChild(btn("Fill exam grades",fillAbittiExamGrades,"primary"));}
+    if(IS_ABITTI){actions.appendChild(btn("Import OmaAbitti",importDialog,"primary"));if(placementsForReviewPath(location.pathname).length)actions.appendChild(btn("Fill exam grades",fillAbittiExamGrades,"primary"));}
     actions.append(btn(compact?"Full view":"Compact",()=>{setPanelState(true,!compact);render()}),btn("×",()=>{setPanelState(false,compact);render()}));
     h.appendChild(actions);p.appendChild(h);
     p.style.borderTop="4px solid "+courseColor(active);
@@ -3323,6 +3345,17 @@
 
   try{ensureRoot();render()}catch(error){console.error("ArviointiApina startup:",error)}
 
+  if(IS_ABITTI){
+    let reviewButtonScheduled=false;
+    const updateReviewButton=()=>{try{syncReviewGradeButton()}catch(error){console.warn("ArviointiApina review button:",error)}};
+    updateReviewButton();
+    const reviewObserver=new MutationObserver(()=>{
+      if(reviewButtonScheduled)return;
+      reviewButtonScheduled=true;
+      setTimeout(()=>{reviewButtonScheduled=false;updateReviewButton()},100);
+    });
+    reviewObserver.observe(document.body,{childList:true,subtree:true});
+  }
   if(IS_GRADING_LIST){
     let gradingPickerTimer=null;
     const installPicker=()=>{setupGradingListPicker(false).catch(error=>console.error("ArviointiApina grading-list setup failed",error))};
