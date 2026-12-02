@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.12
+// @version      0.19.0-beta.13
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.12";
+  const APP_VERSION="0.19.0-beta.13";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1802,15 +1802,28 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
 
     return {tokens,score,clean,personNameFromInput,personNameFromLink,comparableName};
   })();
-  function wilmaShortName(value){
-    const m=wilmaRecipientMatcher,name=m.personNameFromInput(value);
-    const comma=name.indexOf(",");
-    if(comma>=0){const surname=name.slice(0,comma).trim(),given=name.slice(comma+1).trim().split(/\s+/)[0];return [given,surname].filter(Boolean).join(" ")}
-    const parts=name.split(/\s+/).filter(Boolean);
-    return parts.length>1?parts[0]+" "+parts[parts.length-1]:parts[0]||"";
+  function wilmaNameVariants(value){
+    const m=wilmaRecipientMatcher,raw=m.personNameFromInput(value),parts=raw.replace(/,/g," ").trim().split(/\s+/).filter(Boolean);
+    if(!parts.length)return [];
+    if(parts.length===1)return [parts[0]];
+    const variants=[parts[0]+" "+parts[parts.length-1]];
+    const comma=raw.indexOf(",");
+    if(comma>=0){
+      const surname=raw.slice(0,comma).trim(),given=raw.slice(comma+1).trim().split(/\s+/)[0];
+      if(given&&surname)variants.unshift(given+" "+surname);
+    }
+    return [...new Set(variants)];
   }
-  function wilmaMatchTokens(value){return wilmaRecipientMatcher.tokens(wilmaShortName(value))}
-  function wilmaMatchScore(a,b){return wilmaRecipientMatcher.score(wilmaShortName(a),wilmaShortName(b))}
+  function wilmaNameComparison(a,b){
+    const m=wilmaRecipientMatcher;let best={score:0,shared:0};
+    for(const x of wilmaNameVariants(a))for(const y of wilmaNameVariants(b)){
+      const xt=m.tokens(x).split(" ").filter(Boolean),yt=m.tokens(y).split(" ").filter(Boolean);
+      const shared=[...new Set(xt)].filter(t=>yt.includes(t)).length,score=m.score(x,y);
+      if(score>best.score||(score===best.score&&shared>best.shared))best={score,shared};
+    }
+    return best;
+  }
+  function wilmaMatchScore(a,b){return wilmaNameComparison(a,b).score}
   function wilmaAvailableGrades(field){
     const list=field.list||(field.getAttribute("list")?document.getElementById(field.getAttribute("list")):null);
     const select=field.tagName==="SELECT"?field:null;
@@ -1819,12 +1832,9 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
     return [...new Map([...container.querySelectorAll("option")].filter(o=>!o.disabled&&!o.closest("optgroup[disabled]")&&o.value.trim()).map(o=>[o.value.trim(),{value:o.value.trim(),label:o.label||o.textContent.trim()||o.value.trim()}])).values()];
   }
   function wilmaRankMatch(target,st){
-    const tokens=wilmaMatchTokens(target).split(" ").filter(Boolean);
     let best={st,score:0,shared:0};
     for(const name of names(st)){
-      const other=wilmaMatchTokens(name).split(" ").filter(Boolean);
-      const shared=[...new Set(tokens)].filter(t=>other.includes(t)).length;
-      const score=wilmaMatchScore(target,name);
+      const {score,shared}=wilmaNameComparison(target,name);
       if(score>best.score||(score===best.score&&shared>best.shared))best={st,score,shared};
     }
     return best;
