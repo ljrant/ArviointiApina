@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.19.0-beta.11
+// @version      0.19.0-beta.12
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.19.0-beta.11";
+  const APP_VERSION="0.19.0-beta.12";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -1721,7 +1721,7 @@
     if(!form)throw Error("Wilma grading form not found.");
     const cells=[...document.querySelectorAll("#header-left-duplicate td.name[id]")];
     const table=document.querySelector("table#grading");
-    const inputs=[...(table?.querySelectorAll("input[name]")||[])];
+    const inputs=[...(table?.querySelectorAll("input[name],select[name]")||[])];
     // The primary grade is the first cell, not absences or other assessment fields.
     const fields=inputs.filter(el=>el.closest("td")?.cellIndex===0&&/^pk\d+_arv/i.test(el.name)&&el.type!=="hidden");
     if(!cells.length||!fields.length)throw Error("Wilma detection: "+cells.length+" student cells, "+fields.length+" grade fields ("+inputs.length+" named inputs in grading table). No grades changed.");
@@ -1802,8 +1802,22 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
 
     return {tokens,score,clean,personNameFromInput,personNameFromLink,comparableName};
   })();
-  function wilmaMatchTokens(value){return wilmaRecipientMatcher.tokens(wilmaRecipientMatcher.personNameFromInput(wilmaRecipientMatcher.clean(value)))}
-  function wilmaMatchScore(a,b){const m=wilmaRecipientMatcher,q=m.personNameFromInput(m.clean(a));return m.score(q,m.comparableName({name:b,type:'student'},q))}
+  function wilmaShortName(value){
+    const m=wilmaRecipientMatcher,name=m.personNameFromInput(value);
+    const comma=name.indexOf(",");
+    if(comma>=0){const surname=name.slice(0,comma).trim(),given=name.slice(comma+1).trim().split(/\s+/)[0];return [given,surname].filter(Boolean).join(" ")}
+    const parts=name.split(/\s+/).filter(Boolean);
+    return parts.length>1?parts[0]+" "+parts[parts.length-1]:parts[0]||"";
+  }
+  function wilmaMatchTokens(value){return wilmaRecipientMatcher.tokens(wilmaShortName(value))}
+  function wilmaMatchScore(a,b){return wilmaRecipientMatcher.score(wilmaShortName(a),wilmaShortName(b))}
+  function wilmaAvailableGrades(field){
+    const list=field.list||(field.getAttribute("list")?document.getElementById(field.getAttribute("list")):null);
+    const select=field.tagName==="SELECT"?field:null;
+    const container=list||select;
+    if(!container)return [];
+    return [...new Map([...container.querySelectorAll("option")].filter(o=>!o.disabled&&!o.closest("optgroup[disabled]")&&o.value.trim()).map(o=>[o.value.trim(),{value:o.value.trim(),label:o.label||o.textContent.trim()||o.value.trim()}])).values()];
+  }
   function wilmaRankMatch(target,st){
     const tokens=wilmaMatchTokens(target).split(" ").filter(Boolean);
     let best={st,score:0,shared:0};
@@ -1837,8 +1851,9 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
     const round=document.createElement("input");round.type="checkbox";
     const roundLabel=document.createElement("label");roundLabel.append(round," Round halves up (7½ → 8)");
     controls.append("Source course: ",source,roundLabel);
-    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri-style matching, including aliases and reversed name order. Scores are similarity, not identity probabilities. Only unambiguous matches of at least 75% with a shared name token are prefilled. Matches of at least 90% are also checked. Weak matches and near ties (within 5 percentage points) are left blank. Choose manually from the ranked dropdown. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself.";
+    const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Ranked name suggestions use OpenApuri scoring on first and last names only (middle names ignored; comma-separated surnames preserved), including aliases and reversed name order. Scores are similarity, not identity probabilities. Only unambiguous matches of at least 75% with a shared name token are prefilled. Matches of at least 90% are also checked. Weak matches and near ties (within 5 percentage points) are left blank. Choose manually from the ranked dropdown. Duplicate assignments are blocked. Existing grades require confirmation. Review and save in Wilma yourself. Export grade edits affect Wilma only, not the gradebook.";
     body.append(controls,note);
+    const optionsNote=document.createElement("p");optionsNote.className="aa-muted aa-small";body.appendChild(optionsNote);
     const coverage=document.createElement("p");coverage.style.fontWeight="bold";const recommendation=btn("",()=>{});recommendation.hidden=true;body.append(coverage,recommendation);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
@@ -1857,14 +1872,25 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
       let count=0;
       for(const r of rows){
         const st=c?.students?.[r.pick.value],x=st?calc(c,st):null;
-        const grade=x?.grade?wilmaGrade(x.grade,round.checked):"";
+        const suggested=x?.grade?wilmaGrade(x.grade,round.checked):"";
+        const grade=r.override==null?suggested:r.override;
+        const allowed=wilmaAvailableGrades(r.target.field);
+        const valid=!allowed.length||allowed.some(o=>o.value===grade);
+        if(r.editor.tagName==="SELECT"){
+          if(![...r.editor.options].some(o=>o.value===grade)&&grade){
+            const option=document.createElement("option");option.value=grade;option.textContent=grade+" (not available in Wilma)";option.disabled=true;r.editor.appendChild(option);
+          }
+          r.editor.value=grade;
+        }else if(r.editor.value!==grade)r.editor.value=grade;
+        r.editor.disabled=!st;
+        r.reset.disabled=r.override==null;
         r.grade=grade;r.pct.textContent=x?weightedDisplay(x):"—";
-        r.original.textContent=x?.grade||"—";r.next.textContent=grade||"—";
+        r.original.textContent=x?.grade||"—";
         const old=r.target.field.value.trim();
         r.existing.textContent=old||"—";
         const match=r.ranked.find(o=>o.st.id===r.pick.value);const score=match?.score||0;
         r.matchCell.textContent=st?Math.round(score*100)+"%"+(r.nearTie&&r.pick.value===r.ranked[0]?.st.id?" · near tie":""):r.ranked.length?Math.round(r.ranked[0].score*100)+"% best · "+(r.nearTie?"ambiguous":"no reliable match"):"No candidates";r.matchCell.style.color=st?wilmaMatchColor(score):"#a32121";r.matchCell.style.fontWeight="bold";
-        const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old?"Confirm replacement":"Ready";
+        const reason=!st?"No confirmed match":used.get(st.id)>1?"Duplicate match":!grade?"No transferable grade":!valid?"Grade not available in Wilma":r.target.field.disabled||r.target.field.readOnly?"Read-only":old===grade?"Already identical":old?"Confirm replacement":"Ready";
         r.status.textContent=reason;r.cb.disabled=reason!=="Ready"&&reason!=="Confirm replacement";
         if(r.cb.disabled)r.cb.checked=false;
         if(r.cb.checked)count++;
@@ -1875,6 +1901,8 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
       rows=[];tbody.replaceChildren();
       const c=db.courses[source.value];if(!c){refresh();return}
       const students=Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"));
+      const known=targets.filter(t=>wilmaAvailableGrades(t.field).length).length;
+      optionsNote.textContent=known===targets.length?"Grade options loaded from Wilma's grading controls.":known+" / "+targets.length+" rows expose native grade options. Other rows allow manual text entry; Wilma's allowed values are not yet verified.";
       const strong=targets.filter(target=>{const ranked=students.map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length;
       const courseFit=Object.values(db.courses).map(course=>({course,count:targets.filter(target=>{const ranked=Object.values(course.students||{}).map(st=>wilmaRankMatch(target.name,st)).sort((a,b)=>b.score-a.score);return wilmaDefaultMatch(ranked).auto}).length})).sort((a,b)=>b.count-a.count);
       coverage.textContent="Wilma: "+targets.length+" students · Selected course: "+students.length+" students · "+strong+" strong matches.";
@@ -1892,8 +1920,16 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
         const td=value=>{const el=document.createElement("td");if(typeof value==="string")el.textContent=value;else el.appendChild(value);tr.appendChild(el);return el};
         td(cb);td(target.name);td(pick);
         const matchCell=td(""),pct=td(""),original=td(""),existing=td(""),next=td(""),status=td("");
-        rows.push({target,cb,pick,matchCell,ranked,nearTie,pct,original,existing,next,status,grade:""});
-        pick.onchange=()=>{cb.checked=false;const row=rows.find(r=>r.cb===cb);row.manuallyConfirmed=false;refresh()};cb.onchange=()=>{const row=rows.find(r=>r.cb===cb);row.manuallyConfirmed=cb.checked;refresh()};
+        const allowed=wilmaAvailableGrades(target.field),editor=document.createElement(allowed.length?"select":"input");
+        editor.className=allowed.length?"aa-select":"aa-input aa-result-input";
+        editor.setAttribute("aria-label","Export grade for "+target.name);
+        if(allowed.length){editor.appendChild(new Option("—",""));for(const o of allowed)editor.appendChild(new Option(o.label,o.value))}
+        else{editor.type="text";editor.placeholder="Grade";editor.maxLength=target.field.maxLength>0?target.field.maxLength:20;}
+        const row={target,cb,pick,matchCell,ranked,nearTie,pct,original,existing,next,status,editor,override:null,grade:""};
+        const reset=btn("↺",()=>{row.override=null;refresh()});reset.title="Reset to calculated grade";row.reset=reset;
+        editor.onchange=()=>{row.override=editor.value.trim();refresh()};
+        next.append(editor,reset);rows.push(row);
+        pick.onchange=()=>{cb.checked=false;row.manuallyConfirmed=false;row.override=null;refresh()};cb.onchange=()=>{const row=rows.find(r=>r.cb===cb);row.manuallyConfirmed=cb.checked;refresh()};
         tbody.appendChild(tr);
       }
       refresh();
@@ -1908,6 +1944,7 @@ const norm=x=>String(x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLo
         if(current.length!==targets.length||targets.some(t=>!current.some(n=>n.id===t.id&&n.field===t.field&&n.name===t.name)))throw Error("Wilma student list changed. Reopen export.");
         for(const r of chosen){
           if(!r.target.field.isConnected||r.target.field.disabled||r.target.field.readOnly )throw Error("A grade field changed. Reopen export.");
+          const allowed=wilmaAvailableGrades(r.target.field);if(allowed.length&&!allowed.some(o=>o.value===r.grade))throw Error("Grade is no longer available in Wilma.");
         }
         const approved=[];let skipped=0;
         for(const r of chosen){
