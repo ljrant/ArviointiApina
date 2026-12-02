@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ArviointiApina BETA
 // @namespace    https://github.com/ljrant/ArviointiApina
-// @version      0.18.1-beta.3
+// @version      0.19.0-beta.1
 // @description  BETA: OmaAbitti + Google Forms result collector and weighted course gradebook.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -24,7 +24,7 @@
   "use strict";
 
   const KEY="arviointiapina_userscript_beta_v1";
-  const APP_VERSION="0.18.1-beta.3";
+  const APP_VERSION="0.19.0-beta.1";
   const APP_NAME="ArviointiApina BETA";
   const FINNISH={
     "10":90,
@@ -448,9 +448,9 @@
   function isStudentOnCourse(c,id){return !!c.students?.[id]}
   function activateStudent(c,st){ensureStudentPools(c);if(!st)return null;delete c.detachedStudents[st.id];c.students[st.id]=st;st.updatedAt=now();c.updatedAt=now();return st}
   function detachStudent(c,id){ensureStudentPools(c);const st=c.students[id];if(!st)return;delete c.students[id];c.detachedStudents[id]=st;st.updatedAt=now();c.updatedAt=now()}
-  function deleteStudentPermanently(c,id){ensureStudentPools(c);delete c.students[id];delete c.detachedStudents[id];for(const a of Object.values(c.assessments||{})){delete a.results?.[id];for(const p of a.parts||[])delete p.results?.[id]}c.updatedAt=now()}
+  function deleteStudentPermanently(c,id){ensureStudentPools(c);delete c.students[id];delete c.detachedStudents[id];for(const a of Object.values(c.assessments||{})){delete a.results?.[id];delete a.gradeOverrides?.[id];for(const p of a.parts||[]){delete p.results?.[id];delete p.gradeOverrides?.[id]}}c.updatedAt=now()}
   function studentHasAssessmentResult(a,id){return hasParts(a)?a.parts.some(p=>Object.prototype.hasOwnProperty.call(p.results||{},id)):Object.prototype.hasOwnProperty.call(a.results||{},id)}
-  function removeStudentFromAssessment(a,id){delete a.results?.[id];for(const p of a.parts||[])delete p.results?.[id];a.updatedAt=now()}
+  function removeStudentFromAssessment(a,id){delete a.results?.[id];delete a.gradeOverrides?.[id];for(const p of a.parts||[]){delete p.results?.[id];delete p.gradeOverrides?.[id]};a.updatedAt=now()}
 
   function levenshtein(a,b){
     if(a===b)return 0;if(!a.length)return b.length;if(!b.length)return a.length;
@@ -706,7 +706,7 @@
     if(!hasParts(a))return a.results?.[studentId]||null;
     let any=false,total=0,completed=0;
     for(const p of a.parts){
-      const r=p.results?.[studentId],points=num(r?.points);
+      const r=p.results?.[studentId],points=scoreNumber(r?.points);
       if(Number.isFinite(points)){any=true;total+=points*partEffect(p);completed++}
     }
     if(!any)return null;
@@ -970,31 +970,105 @@
     return Math.max(0,num(a.defaultWeight)||0);
   }
 
-  function gradeFor(c,pct){
-    const map=currentBoundaries(c);
+  function gradeFor(c,pct,map=currentBoundaries(c)){
+    if(!Number.isFinite(pct))return "";
     return Object.entries(map||{}).map(([g,t])=>[g,num(t)]).filter(([,t])=>Number.isFinite(t)).sort((a,b)=>b[1]-a[1]).find(([,t])=>pct>=t)?.[0]||"";
   }
-
-  function calc(c,s){
-    let total=0,used=0;
+  function scoreNumber(v){return v==null||String(v).trim()===""?NaN:num(v)}
+  function assessmentBoundaries(c,a,parent=null){return a.gradeBoundaries||parent?.gradeBoundaries||currentBoundaries(c)}
+  function assessmentGrade(c,a,id,parent=null){
+    const map=assessmentBoundaries(c,a,parent),manual=a.gradeOverrides?.[id];
+    if(manual!=null&&Object.prototype.hasOwnProperty.call(map,manual))return manual;
+    const p=scoreNumber(effectiveResult(a,id)?.points),m=effectiveMax(a);
+    return Number.isFinite(p)&&m>0?gradeFor(c,p/m*100,map):"";
+  }
+  function numericScale(map){
+    const values=Object.keys(map||{}).map(numericGrade);
+    return values.length&&values.every(v=>v!=null)?[Math.min(...values),Math.max(...values)]:null;
+  }
+  function compatibleScale(a,b){const x=numericScale(a),y=numericScale(b);return !!(x&&y&&x[0]===y[0]&&x[1]===y[1])}
+  function calc(c,s,courseMap=currentBoundaries(c)){
+    let total=0,used=0,gradeTotal=0,gradeUsed=0,missing=false,gradeMissing=false,incompatible=false;
+    const useGrades=c.grading.calculationMethod==="grades";
     for(const a of Object.values(c.assessments)){
-      const max=effectiveMax(a),r=effectiveResult(a,s.id),p=num(r?.points),w=weightFor(s,a),has=Number.isFinite(p)&&Number.isFinite(max)&&max>0;
-      if(has){total+=(p/max*100)*w;used+=w}else if(c.grading.missingPolicy==="zero")used+=w;
+      const w=weightFor(s,a);if(!w)continue;
+      const max=effectiveMax(a),p=scoreNumber(effectiveResult(a,s.id)?.points);
+      if(Number.isFinite(p)&&max>0){total+=p/max*100*w;used+=w}
+      else{missing=true;if(c.grading.missingPolicy==="zero")used+=w}
+      const map=a.gradeBoundaries||courseMap;
+      if(!compatibleScale(map,courseMap)){incompatible=true;continue}
+      const manual=a.gradeOverrides?.[s.id];
+      const g=manual!=null&&Object.prototype.hasOwnProperty.call(map,manual)?manual:Number.isFinite(p)&&max>0?gradeFor(c,p/max*100,map):"";
+      const n=numericGrade(g);
+      if(n!=null){gradeTotal+=n*w;gradeUsed+=w}
+      else{gradeMissing=true;if(c.grading.missingPolicy==="zero"){gradeTotal+=numericScale(map)[0]*w;gradeUsed+=w}}
     }
-    const pct=used>0?total/used:null;
-    return{pct,grade:pct==null?"":gradeFor(c,pct)};
+    const incomplete=c.grading.missingPolicy==="incomplete";
+    const pct=used>0&&!(incomplete&&missing)?total/used:null;
+    const average=gradeUsed>0&&!incompatible&&!(incomplete&&gradeMissing)?gradeTotal/gradeUsed:null;
+    const calculated=useGrades?(average==null?"":String(Math.round(average))):gradeFor(c,pct,courseMap);
+    const override=s.manualCourseGrade;
+    return {pct,average,calculated,grade:override!=null&&Object.prototype.hasOwnProperty.call(courseMap,override)?override:calculated,useGrades,incompatible};
+  }
+  function weightedDisplay(x,d=2){return x.useGrades?(x.average==null?"—":fmt(x.average,d)):(x.pct==null?"—":fmt(x.pct,d)+"%")}
+  function editAssessmentGrade(c,a,st,parent=null){
+    const map=assessmentBoundaries(c,a,parent);
+    const v=prompt(st.canonicalName+" / "+a.name+"\nManual exam grade (blank = automatic). Allowed: "+Object.keys(map).join(", "),a.gradeOverrides?.[st.id]||"");
+    if(v===null)return;
+    const g=v.trim();if(g&&!Object.prototype.hasOwnProperty.call(map,g))return alert("Invalid grade.");
+    a.gradeOverrides||={};if(g)a.gradeOverrides[st.id]=g;else delete a.gradeOverrides[st.id];save();render();
+  }
+  function editFinalGrade(c,st){
+    const v=prompt(st.canonicalName+"\nManual course grade (blank = automatic). Allowed: "+Object.keys(currentBoundaries(c)).join(", "),st.manualCourseGrade||"");
+    if(v===null)return;const g=v.trim();if(g&&!Object.prototype.hasOwnProperty.call(currentBoundaries(c),g))return alert("Invalid grade.");
+    if(g)st.manualCourseGrade=g;else delete st.manualCourseGrade;save();render();
+  }
+  function editAssessmentBoundaries(c,a,parent=null){
+    const raw=prompt("Exam grade boundaries: grade → minimum percentage (JSON). Blank = follow course / parent.",boundaryJson(assessmentBoundaries(c,a,parent)));
+    if(raw===null)return;
+    try{if(raw.trim())a.gradeBoundaries=validateBoundaries(JSON.parse(raw));else delete a.gradeBoundaries;save();render()}catch(e){alert(e.message)}
+  }
+  function fillAbittiExamGrades(){
+    const detected=detectExam();if(!detected?.students.length)return alert("No exam results detected.");
+    const placements=placementsForReviewPath(detected.reviewPath);
+    if(!placements.length)return alert("This exam is not linked to the gradebook. Import it first.");
+    const overlay=document.createElement("div");overlay.className="aa-modal-overlay";const modal=document.createElement("div");modal.className="aa-modal aa-modal-wide";
+    const head=document.createElement("div");head.className="aa-modal-head";head.textContent="Fill OmaAbitti exam grades";
+    const body=document.createElement("div");body.className="aa-modal-body";const source=document.createElement("select");source.className="aa-select";
+    placements.forEach((p,i)=>{const o=document.createElement("option");o.value=String(i);o.textContent=p.course.name+" / "+p.assessment.name+(p.part?" / "+p.part.name:"");source.appendChild(o)});
+    body.append("Source exam: ",source);
+    const note=document.createElement("p");note.textContent="Only individual exam or exam-part grades are used. Existing differing grades are unchecked by default. Review and save in OmaAbitti.";body.appendChild(note);
+    const table=document.createElement("table");table.className="aa-table";table.innerHTML="<thead><tr><th>Select</th><th>OmaAbitti student</th><th>Gradebook student</th><th>Existing</th><th>Exam grade</th><th>Status</th></tr></thead>";const tbody=document.createElement("tbody");table.appendChild(tbody);body.appendChild(table);
+    const foot=document.createElement("div");foot.className="aa-modal-foot";const apply=btn("Fill selected grades",()=>{},"primary");foot.append(btn("Cancel",()=>overlay.remove()),apply);
+    let rows=[];
+    function draw(){
+      rows=[];tbody.replaceChildren();const p=placements[Number(source.value)],a=p.part||p.assessment,c=p.course;
+      const students=Object.values(c.students||{});
+      for(const row of document.querySelectorAll("#scoreTable tbody tr.student")){
+        const field=row.querySelector(".gradingText"),name=studentNameFromRow(row),paper=field?.getAttribute("data-answer-paper-id"),e=email(row.querySelector(".email")?.textContent);
+        const matches=students.filter(st=>{const r=a.results?.[st.id];return (paper&&r?.answerPaperId===paper)||(e&&(st.emails||[]).map(email).includes(e))||(name&&names(st).some(n=>wilmaNameKey(n)===wilmaNameKey(name)))});
+        const st=matches.length===1?matches[0]:null,g=st?assessmentGrade(c,a,st.id,p.part?p.assessment:null):"",old=String(field?.value??"").trim();
+        const cb=document.createElement("input");cb.type="checkbox";cb.disabled=!field||field.disabled||field.readOnly||!g||old===g;cb.checked=!cb.disabled&&!old;
+        const tr=tbody.insertRow();tr.insertCell().appendChild(cb);for(const v of [name,st?.canonicalName||"—",old||"—",g||"—",!st?"Unmatched / ambiguous":!g?"No exam grade":old===g?"Already identical":old?"Confirm replacement":"Ready"]){tr.insertCell().textContent=v}
+        rows.push({field,st,g,old,cb});
+      }
+      const counts=new Map();for(const x of rows)if(x.st)counts.set(x.st.id,(counts.get(x.st.id)||0)+1);
+      for(const x of rows)if(x.st&&counts.get(x.st.id)>1){x.cb.checked=false;x.cb.disabled=true}
+    }
+    source.onchange=draw;apply.onclick=()=>{const chosen=rows.filter(x=>x.cb.checked&&!x.cb.disabled);if(!chosen.length)return alert("Select grades first.");if(!confirm("Fill "+chosen.length+" individual exam grades?"))return;let n=0;for(const x of chosen){if(!x.field.isConnected||x.field.disabled||x.field.readOnly||String(x.field.value??"").trim()!==x.old)continue;if(x.old&&!confirm(x.st.canonicalName+": replace "+x.old+" with "+x.g+"?"))continue;x.field.value=x.g;x.field.dispatchEvent(new Event("input",{bubbles:true}));x.field.dispatchEvent(new Event("change",{bubbles:true}));n++}overlay.remove();alert(n+" exam grades filled. Review and save in OmaAbitti.")};
+    modal.append(head,body,foot);overlay.appendChild(modal);document.body.appendChild(overlay);draw();
   }
 
   function csvEscape(v,sep=";"){const s=String(v??"");return s.includes(sep)||/["\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
   function download(name,text,type){const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
   function exportCSV(c){
     const as=Object.values(c.assessments),head=["Student","Email"];
-    for(const a of as)head.push(a.name+" Points",a.name+" Max",a.name+" Weight");
-    head.push("Weighted %","Final Grade");const lines=[head.map(csvEscape).join(";")];
+    for(const a of as)head.push(a.name+" Points",a.name+" Max",a.name+" Weight",a.name+" Grade");
+    head.push("Weighted %","Weighted exam grade","Calculated course grade","Final course grade");const lines=[head.map(csvEscape).join(";")];
     for(const s of Object.values(c.students).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){
       const r=[s.canonicalName,s.emails?.[0]||""],x=calc(c,s);
-      for(const a of as){const ar=effectiveResult(a,s.id);r.push(ar?.points??"",effectiveMax(a),weightFor(s,a));}
-      r.push(x.pct==null?"":x.pct.toFixed(2),x.grade);lines.push(r.map(csvEscape).join(";"));
+      for(const a of as){const ar=effectiveResult(a,s.id);r.push(ar?.points??"",effectiveMax(a),weightFor(s,a),assessmentGrade(c,a,s.id));}
+      r.push(x.pct==null?"":x.pct.toFixed(2),x.average==null?"":x.average.toFixed(2),x.calculated,x.grade);lines.push(r.map(csvEscape).join(";"));
     }
     download(c.name.replace(/[^\w-]+/g,"_")+"_gradebook.csv","\uFEFF"+lines.join("\r\n"),"text/csv;charset=utf-8");
   }
@@ -1298,7 +1372,7 @@
     }
 
     const actions=document.createElement("div");actions.className="aa-head-actions";
-    if(IS_ABITTI)actions.appendChild(btn("Import OmaAbitti",importDialog,"primary"));
+    if(IS_ABITTI){actions.appendChild(btn("Import OmaAbitti",importDialog,"primary"));actions.appendChild(btn("Fill exam grades",fillAbittiExamGrades,"primary"));}
     actions.append(btn(compact?"Full view":"Compact",()=>{setPanelState(true,!compact);render()}),btn("×",()=>{setPanelState(false,compact);render()}));
     h.appendChild(actions);p.appendChild(h);
     p.style.borderTop="4px solid "+courseColor(active);
@@ -1556,7 +1630,7 @@
     body.append(controls,note);
     const wrap=document.createElement("div");wrap.className="aa-table-wrap aa-student-picker-scroll";
     const table=document.createElement("table");table.className="aa-table";
-    table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Weighted %</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
+    table.innerHTML="<thead><tr><th></th><th>Wilma student</th><th>Gradebook student</th><th>Weighted result</th><th>Gradebook grade</th><th>Existing</th><th>Export</th><th>Status</th></tr></thead>";
     const tbody=document.createElement("tbody");table.appendChild(tbody);wrap.appendChild(table);body.appendChild(wrap);
     const foot=document.createElement("div");foot.className="aa-modal-foot";
     const close=()=>overlay.remove();
@@ -1571,8 +1645,8 @@
       let count=0;
       for(const r of rows){
         const st=c?.students?.[r.pick.value],x=st?calc(c,st):null;
-        const grade=x?.pct==null?"":wilmaGrade(x.grade,round.checked);
-        r.grade=grade;r.pct.textContent=x?.pct==null?"—":fmt(x.pct,2)+"%";
+        const grade=x?.grade?wilmaGrade(x.grade,round.checked):"";
+        r.grade=grade;r.pct.textContent=x?weightedDisplay(x):"—";
         r.original.textContent=x?.grade||"—";r.next.textContent=grade||"—";
         const old=r.target.field.value.trim();
         r.existing.textContent=old||"—";
@@ -1697,16 +1771,16 @@
           const r=e.part?e.a.results?.[st.id]:effectiveResult(e.a,st.id),max=e.part?num(e.a.maxPoints):effectiveMax(e.a);
           const points=r&&r.points!==null&&r.points!==undefined&&String(r.points).trim()!==""?num(r.points):NaN;
           const pct=Number.isFinite(points)&&max>0?points/max*100:null;
-          return {points:Number.isFinite(points)?points:null,max,pct,grade:pct===null?"":gradeFor(c,pct)};
+          return {points:Number.isFinite(points)?points:null,max,pct,grade:assessmentGrade(c,e.a,st.id,e.part?assessments.find(a=>a.parts?.includes(e.a)):null)};
         });
-        return {st,result,projected:result.pct==null?"":wilmaGrade(result.grade,round.checked),values};
+        return {st,result,projected:result.grade?wilmaGrade(result.grade,round.checked):"",values};
       });
       return {c,rows,exams};
     }
     function draw(){
       content.replaceChildren();const groups=[...selected].map(id=>db.courses[id]).filter(Boolean).map(build);
       if(!groups.length){content.textContent="Select at least one course.";return}
-      const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Active students only. Exam grades use the current course boundaries; missing exam results are excluded. Course grades use existing weights and missing-result policy. SD = population standard deviation; quartiles are interpolated. Numeric grade statistics use +/− as ±0.25 and ½ as +0.5. Non-numeric grades appear in distributions but not numeric summaries. Wilma grades are calculated from course grades using the same conversion as Wilma export; no grades are read from Wilma.";content.appendChild(note);
+      const note=document.createElement("div");note.className="aa-muted aa-small";note.textContent="Active students only. Exam grades use individual assessment boundaries and overrides; missing exam results are excluded. Course grades use existing weights and missing-result policy. SD = population standard deviation; quartiles are interpolated. Numeric grade statistics use +/− as ±0.25 and ½ as +0.5. Non-numeric grades appear in distributions but not numeric summaries. Wilma grades are calculated from course grades using the same conversion as Wilma export; no grades are read from Wilma.";content.appendChild(note);
       const compare=card(content,"Course comparison");
       const measures=[
         ["Students",g=>g.rows.length],
@@ -1806,18 +1880,18 @@
       };
       weightWrap.append(weight,document.createTextNode("%"));compactMeta.appendChild(weightWrap);
       th.appendChild(compactMeta);
-      hr.appendChild(th);
+      hr.appendChild(th);hr.appendChild(sortableHeader(a.name+" grade","examgrade:"+a.id));
     }
 
-    hr.append(sortableHeader("Weighted","weighted"),sortableHeader("Grade","grade"));
+    hr.append(sortableHeader(c.grading.calculationMethod==="grades"?"Weighted grade":"Weighted %","weighted"),sortableHeader("Calculated course grade","calculated"),sortableHeader("Final course grade","grade"));
     const actionTh=document.createElement("th");hr.appendChild(actionTh);
     thead.appendChild(hr);table.appendChild(thead);
     const body=document.createElement("tbody");table.appendChild(body);wrap.appendChild(table);parent.appendChild(wrap);
 
     const sortValue=(st)=>{
       if(sortKey==="student")return norm(st.canonicalName);
-      if(sortKey==="weighted"){const x=calc(c,st);return x.pct==null?null:x.pct}
-      if(sortKey==="grade"){const x=calc(c,st),n=num(x.grade);return Number.isFinite(n)?n:String(x.grade||"")}
+      if(sortKey==="weighted"){const x=calc(c,st);return x.useGrades?x.average:x.pct}
+      if(sortKey==="grade"||sortKey==="calculated"){const x=calc(c,st),g=sortKey==="grade"?x.grade:x.calculated;return numericGrade(g)??g}if(sortKey.startsWith("examgrade:")){const a=c.assessments[sortKey.slice(10)],g=assessmentGrade(c,a,st.id);return numericGrade(g)??g}
       if(sortKey.startsWith("assessment:")){
         const id=sortKey.slice("assessment:".length),a=c.assessments[id];
         if(!a)return null;
@@ -1894,13 +1968,13 @@
           line.appendChild(sp);
           if(answerLinks.childNodes.length)line.appendChild(answerLinks);
           line.appendChild(weightWrap);
-          td.appendChild(line);tr.appendChild(td);
+          td.appendChild(line);tr.appendChild(td);const ag=document.createElement("td");ag.appendChild(btn(assessmentGrade(c,a,st.id)||"—",()=>editAssessmentGrade(c,a,st)));if(hasParts(a))for(const p of a.parts){const partBtn=btn(p.name+": "+(assessmentGrade(c,p,st.id,a)||"—"),()=>editAssessmentGrade(c,p,st,a));partBtn.title="Individual exam part grade";ag.append(document.createElement("br"),partBtn)}tr.appendChild(ag);
         }
-        const pct=document.createElement("td");pct.textContent=x.pct==null?"—":fmt(x.pct,1)+"%";tr.appendChild(pct);
-        const gt=document.createElement("td");gt.appendChild(btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));tr.appendChild(gt);
+        const pct=document.createElement("td");pct.textContent=weightedDisplay(x);if(x.incompatible&&x.useGrades)pct.title="Incompatible or nonnumeric exam grade scale";tr.appendChild(pct);const calculated=document.createElement("td");calculated.textContent=x.calculated||"—";tr.appendChild(calculated);
+        const gt=document.createElement("td");gt.appendChild(btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));gt.appendChild(btn("Edit",()=>editFinalGrade(c,st)));tr.appendChild(gt);
         const act=document.createElement("td");act.appendChild(btn("Weights",()=>editWeights(c,st)));tr.appendChild(act);body.appendChild(tr);
       }
-      if(!ss.length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=as.length+4;td.className="aa-empty";td.textContent="No students match the search.";tr.appendChild(td);body.appendChild(tr)}
+      if(!ss.length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=as.length*2+5;td.className="aa-empty";td.textContent="No students match the search.";tr.appendChild(td);body.appendChild(tr)}
     }
     search.oninput=draw;draw();
   }
@@ -2024,7 +2098,7 @@
       td1.appendChild(n);td2.appendChild(m);td3.textContent=Object.keys(p.results||{}).length;
       const source=sourceLink(p.source,p.source?.reviewPath?"Open exam ↗":(p.source?.type||""));
       if(source)td4.appendChild(source);else td4.textContent=p.source?.type||"";
-      td5.appendChild(btn("Delete part",()=>{
+      td5.appendChild(btn("Grade boundaries",()=>editAssessmentBoundaries(c,p,a)));td5.appendChild(btn("Delete part",()=>{
         if(!confirm('Delete part "'+p.name+'" and all its results?'))return;
         a.parts=a.parts.filter(x=>x.id!==p.id);syncCompositeMax(a);a.updatedAt=now();c.updatedAt=now();save();overlay.remove();render();
       },"danger"));
@@ -2120,7 +2194,7 @@
       w.onchange=()=>{const x=num(w.value);if(x>=0){a.defaultWeight=x;a.updatedAt=now();save()}render()};
       const td1=document.createElement("td"),td2=document.createElement("td"),td3=document.createElement("td"),td4=document.createElement("td"),td5=document.createElement("td");
       td1.appendChild(n);td2.appendChild(m);td3.appendChild(w);td4.textContent=assessmentResultCount(a);
-      if(hasParts(a))td5.appendChild(btn("Parts ("+a.parts.length+")",()=>manageAssessmentParts(c,a)));
+      td5.appendChild(btn("Grade boundaries",()=>editAssessmentBoundaries(c,a)));if(hasParts(a))td5.appendChild(btn("Parts ("+a.parts.length+")",()=>manageAssessmentParts(c,a)));
       td5.append(btn("Students",()=>manageAssessmentStudents(c,a)),btn("Delete",()=>{
         if(!confirm('Delete "'+a.name+'" and all its results?'))return;
         delete c.assessments[a.id];for(const st of Object.values(allKnownStudents(c)))delete st.weightingOverrides?.[a.id];c.updatedAt=now();save();render();
@@ -2262,7 +2336,7 @@
     miss.value=c.grading.missingPolicy||"redistribute";
     miss.onchange=()=>{c.grading.missingPolicy=miss.value;c.updatedAt=now();save();render()};
 
-    calcCard.append("Boundary preset: ",preset,document.createElement("br"),document.createElement("br"),"Missing result: ",miss);
+    const method=document.createElement("select");method.className="aa-select";method.innerHTML='<option value="points">Weighted point percentages</option><option value="grades">Weighted exam grades</option>';method.value=c.grading.calculationMethod||"points";method.onchange=()=>{if(method.value==="grades"&&!numericScale(currentBoundaries(c))){alert("Grade averaging requires a numeric scale.");method.value=c.grading.calculationMethod||"points";return}c.grading.calculationMethod=method.value;save();render()};miss.append(new Option("Mark incomplete","incomplete"));miss.value=c.grading.missingPolicy||"redistribute";calcCard.append("Course grade calculation: ",method,document.createElement("br"),document.createElement("br"),"Boundary preset: ",preset,document.createElement("br"),document.createElement("br"),"Missing result: ",miss);
 
     const passWrap=document.createElement("div");passWrap.className="aa-pass-settings";
     const passTitle=document.createElement("div");passTitle.textContent="Pass threshold %";
@@ -2404,9 +2478,9 @@
         tr.append(g,m,r);previewBody.appendChild(tr);
       }
 
-      const students=Object.values(c.students||{}).map(st=>({st,result:calc(c,st)}))
+      const students=Object.values(c.students||{}).map(st=>({st,result:calc(c,st,boundaries)}))
         .sort((a,b)=>{
-          const ap=a.result.pct,bp=b.result.pct;
+          const ap=a.result.useGrades?a.result.average:a.result.pct,bp=b.result.useGrades?b.result.average:b.result.pct;
           if(ap==null&&bp!=null)return 1;
           if(ap!=null&&bp==null)return-1;
           if(ap!=null&&bp!=null&&ap!==bp)return bp-ap;
@@ -2416,8 +2490,8 @@
       for(const {st,result} of students){
         const tr=document.createElement("tr");
         const name=document.createElement("td");name.textContent=st.canonicalName;
-        const pct=document.createElement("td");pct.textContent=result.pct==null?"—":fmt(result.pct,1)+"%";
-        const grade=document.createElement("td");grade.className="aa-preview-grade";grade.textContent=result.pct==null?"—":(gradeFromPreviewBoundaries(boundaries,result.pct)||"—");
+        const pct=document.createElement("td");pct.textContent=weightedDisplay(result);
+        const grade=document.createElement("td");grade.className="aa-preview-grade";grade.textContent=result.grade||"—";
         tr.append(name,pct,grade);studentPreviewBody.appendChild(tr);
       }
 
@@ -2437,7 +2511,7 @@
 
   function compactView(p){
     const content=document.createElement("div");content.className="aa-content";p.appendChild(content);const c=course();if(!c)return noCourse(content);const q=document.createElement("input");q.className="aa-input";q.placeholder="Search student...";q.style.width="100%";q.style.marginBottom="7px";content.appendChild(q);const list=document.createElement("div");content.appendChild(list);
-    function draw(){list.innerHTML="";const needle=norm(q.value);for(const s of Object.values(c.students).filter(s=>!needle||names(s).some(n=>norm(n).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){const x=calc(c,s),r=document.createElement("div");r.className="aa-mini";const n=document.createElement("div");n.className="aa-mini-name";n.textContent=s.canonicalName;const p=document.createElement("div");p.className="aa-muted aa-small";p.textContent=x.pct==null?"":fmt(x.pct,1)+"%";r.append(n,p,btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));list.appendChild(r)}}q.oninput=draw;draw();
+    function draw(){list.innerHTML="";const needle=norm(q.value);for(const s of Object.values(c.students).filter(s=>!needle||names(s).some(n=>norm(n).includes(needle))).sort((a,b)=>a.canonicalName.localeCompare(b.canonicalName,"fi"))){const x=calc(c,s),r=document.createElement("div");r.className="aa-mini";const n=document.createElement("div");n.className="aa-mini-name";n.textContent=s.canonicalName;const p=document.createElement("div");p.className="aa-muted aa-small";p.textContent=weightedDisplay(x);r.append(n,p,btn(x.grade||"—",async()=>{if(x.grade)await navigator.clipboard.writeText(x.grade)}));list.appendChild(r)}}q.oninput=draw;draw();
   }
 
 
